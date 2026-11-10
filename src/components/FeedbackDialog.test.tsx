@@ -1,0 +1,45 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { FeedbackDialog, FeedbackPromptBanner } from "./FeedbackDialog";
+import { resetFeedbackCache } from "../hooks/useFeedback";
+import { readMelaLook } from "../lib/mela";
+
+// Outside Tauri the hook uses its browser-preview copy of the backend, which starts with no feedback sent.
+beforeEach(() => {
+  resetFeedbackCache();
+  localStorage.removeItem("murmela-mela-look");
+});
+
+describe("Feedback", () => {
+  it("doesn't ask on the Dictate screen before Murmela has been used for a while", async () => {
+    const { container } = render(<FeedbackPromptBanner />);
+    await Promise.resolve();
+    expect(container.textContent).toBe("");
+  });
+
+  it("sends, thanks the user and offers early access", async () => {
+    const onClose = vi.fn();
+    render(<FeedbackDialog onClose={onClose} />);
+    expect(await screen.findByText("Everyone who sends feedback gets early access to new features and Mela's Aurora look.")).toBeTruthy();
+
+    const send = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
+    expect(send.disabled).toBe(true);
+    fireEvent.change(screen.getByPlaceholderText("I wish Murmela could…"), { target: { value: "Add Dutch, please" } });
+
+    fireEvent.click(screen.getByLabelText("Thank me by name in Murmela's credits"));
+    expect(send.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText("First name, as it should appear"), { target: { value: "Ada" } });
+    expect(send.disabled).toBe(false);
+
+    fireEvent.click(send);
+    expect(await screen.findByText("You're now a Murmela Insider")).toBeTruthy();
+    expect(screen.getByText("Mela's Aurora look is yours")).toBeTruthy();
+    expect(readMelaLook()).toBe("aurora");
+    fireEvent.click(screen.getByRole("button", { name: "Turn on early access" }));
+    expect(await screen.findByText("Early access is on. New features reach you first.")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});

@@ -103,13 +103,8 @@ impl WarmAsrWorker {
         if !matches!(self.child.try_wait(), Ok(None)) {
             return false;
         }
-        loop {
-            match self.output.try_recv() {
-                Ok(_) => return false,
-                Err(mpsc::TryRecvError::Empty) => return true,
-                Err(mpsc::TryRecvError::Disconnected) => return false,
-            }
-        }
+        // Reusable only when nothing is waiting and the pipe is still open.
+        matches!(self.output.try_recv(), Err(mpsc::TryRecvError::Empty))
     }
 
     fn send(&mut self, request: &crate::transcription_worker::WorkerRequest) -> Result<()> {
@@ -534,7 +529,7 @@ impl TranslationService {
         }
         let settings = storage::get_settings_from_db_path(&self.db_path)?;
         if !settings.translation_enabled {
-            bail!("Turn on Translate while you dictate in Settings → Languages.");
+            bail!("Turn on Translate while you dictate in Settings → Translation.");
         }
         let (spec, model) = self.selected_model()?;
         if helper_path(&self.app).is_none() {
@@ -561,7 +556,7 @@ impl TranslationService {
             .and_then(model_spec)
             .and_then(installed)
             .or_else(|| MODELS.iter().find_map(installed))
-            .ok_or_else(|| anyhow!("Download the translation model in Settings → Languages."))
+            .ok_or_else(|| anyhow!("Download the translation model in Settings → Translation."))
     }
     /// Loads the translation model in the background while the user dictates,
     /// when translation is ready and macOS has enough free memory.
@@ -1287,7 +1282,7 @@ impl TranslationService {
             hash.update(&buffer[..n]);
         }
         if format!("{:x}", hash.finalize()) != spec.sha256 {
-            bail!("Translation model is damaged. Download it again in Settings → Languages.");
+            bail!("Translation model is damaged. Download it again in Settings → Translation.");
         }
         let current = path.metadata()?;
         if (current.len(), current.modified()?) != fingerprint {

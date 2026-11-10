@@ -1,5 +1,31 @@
 # Release notes
 
+## Murmela 1.3.3: quicker, lighter
+
+- Whisper transcribes about 20% faster, in dictation and for files, with the same accuracy.
+- The dictation pill appears the moment you press the shortcut, instead of a moment later.
+- Murmela wakes up much less often while it waits in the menu bar, which is easier on your battery.
+- On Macs with less than 16 GB of memory, Live dictation releases its models (about 1.4 GB) after 10 minutes without a dictation, and loads them again on your next press. From 16 GB they stay ready, as before.
+- With translating selected text switched off, Murmela starts one background process fewer.
+- File transcription: the time left now counts down smoothly instead of jumping, and identifying speakers has its own part of the progress bar.
+- Deleted transcripts and translations are now overwritten in Murmela's library file, not just marked as free space.
+- Settings: the Languages tab is now called Translation, and Language you speak has moved to Dictation.
+
+## Murmela 1.3.2: give 3 months, get a year
+
+- Invite a friend from Settings → License: they get 3 months of Murmela Pro for free, and 20% off if they keep it.
+- When a friend buys, you get a year: a year of Pro on Free, another year of updates on Pro, or a year to give away on Lifetime. A friend who starts the free trial earns you a month (up to 6 a year).
+- Rewards arrive by email as keys that add their time to the key you have, instead of replacing it.
+- A trial shows its days left in Settings → License, and when it ends, Murmela goes back to Free and everything you made stays.
+- Getting your invite link sends only the email address you give for rewards (and a first name, if you like) to murmela.com, only when you press Get my link. It appears in Settings → Network activity.
+
+## Murmela 1.3.1: tell me what to build, and get early access
+
+- Send feedback from the menu bar menu or Settings → About: one box, dictate it if you like. I read every message myself, and you get a reply if you leave your email.
+- Everyone who sends feedback becomes a Murmela Insider: turn on Early access in Settings → About to get new features before everyone else, and dress Mela in her Aurora look, made only for Insiders.
+- If you like, you can be thanked by name in Murmela's credits.
+- Feedback is the only thing Murmela ever sends that you wrote, and only when you press Send. It goes to murmela.com and appears in Settings → Network activity, like every other connection.
+
 ## Murmela 1.3.0: translate what you select, anywhere
 
 - Translate selected text in any app: press ⌘C twice and the translation appears in a small window by the pointer, while the app you are in stays in front. Copy it, edit it in Murmela, or replace the selection with it. Pause or turn off ⌘C twice from that window or in Settings → Languages.

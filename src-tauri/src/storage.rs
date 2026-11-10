@@ -96,10 +96,16 @@ pub fn initialize_database(db_path: &Path) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let connection = open_connection_by_path(db_path)?;
+    // Readers no longer block the writer. Stored in the file, so set once.
+    let mode: String = connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        eprintln!("[storage] journal mode stays {mode}");
+    }
     ensure_schema(&connection)?;
     crate::review::ensure_schema(&connection)?;
     crate::license::ensure_schema(&connection)?;
     crate::network_activity::ensure_schema(&connection)?;
+    crate::feedback::ensure_schema(&connection)?;
     crate::text_translation::ensure_schema(&connection)?;
     recover_interrupted_translations(&connection)?;
     seed_default_settings(&connection)?;
@@ -662,6 +668,7 @@ pub fn delete_transcript(state: &AppState, transcript_id: &str) -> Result<()> {
         [transcript_id],
     )?;
     connection.execute("DELETE FROM transcripts WHERE id = ?1", [transcript_id])?;
+    clear_deleted_from_log(&connection);
     Ok(())
 }
 
@@ -672,6 +679,7 @@ pub fn delete_all_transcripts(state: &AppState) -> Result<()> {
     connection.execute("DELETE FROM transcripts", [])?;
     crate::text_translation::ensure_schema(&connection)?;
     connection.execute("DELETE FROM text_translations", [])?;
+    clear_deleted_from_log(&connection);
     Ok(())
 }
 
@@ -735,8 +743,24 @@ fn open_connection(state: &AppState) -> Result<Connection> {
 pub(crate) fn open_connection_by_path(db_path: &Path) -> Result<Connection> {
     let connection = Connection::open(db_path)
         .with_context(|| format!("failed to open database at {}", db_path.display()))?;
-    connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+    // `secure_delete` overwrites deleted rows instead of leaving them in free
+    // pages; `synchronous = NORMAL` is safe with WAL (set in
+    // `initialize_database`); a writer waits for another instead of failing
+    // at once with SQLITE_BUSY.
+    connection.execute_batch(
+        "PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON; PRAGMA synchronous = NORMAL;",
+    )?;
+    connection.busy_timeout(std::time::Duration::from_secs(5))?;
     Ok(connection)
+}
+
+/// Writes the WAL back into the database file and empties it, so deleted
+/// text is not left behind in `speech_to_text.sqlite-wal`. Best effort: a
+/// reader that is still open can keep part of the log until the next one.
+pub(crate) fn clear_deleted_from_log(connection: &Connection) {
+    if let Err(error) = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
+        eprintln!("[storage] WAL checkpoint failed: {error}");
+    }
 }
 
 fn query_settings(connection: &Connection) -> Result<AppSettings> {
@@ -1591,6 +1615,35 @@ mod tests {
         assert!(update_settings_for_db_path(&path, patch(&["de", "xx"])).is_err());
         assert_eq!(get_settings_from_db_path(&path).unwrap().translation_cycle_languages, ["de", "it", "pl"]);
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn database_uses_wal_and_a_second_writer_waits() {
+        let path = std::env::temp_dir().join(format!("murmela-wal-{}.sqlite", Uuid::new_v4()));
+        initialize_database(&path).unwrap();
+        let first = open_connection_by_path(&path).unwrap();
+        let mode: String = first
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+
+        // One connection holds the write lock briefly; the other must wait
+        // for it instead of failing at once with SQLITE_BUSY.
+        first.execute_batch("BEGIN IMMEDIATE; UPDATE settings SET save_history = save_history;").unwrap();
+        let second_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            let second = open_connection_by_path(&second_path).unwrap();
+            second.execute("UPDATE settings SET save_history = save_history", [])
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        first.execute_batch("COMMIT;").unwrap();
+        assert!(writer.join().unwrap().is_ok());
+
+        clear_deleted_from_log(&first);
+        drop(first);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     #[test]

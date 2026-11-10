@@ -165,6 +165,17 @@ pub struct FileTranscriptionController {
     /// While a call's channels are transcribed one after the other: where each
     /// pass sits in the overall progress, and what the status says.
     progress_window: Arc<Mutex<Option<ProgressWindow>>>,
+    job_progress: Arc<Mutex<JobProgress>>,
+}
+
+/// For the running job: how the bar after preparing the audio is split
+/// between the text and identifying speakers, and the damped time left.
+#[derive(Default)]
+struct JobProgress {
+    /// Share (0–1) that identifying speakers gets; 0 when it will not run.
+    speakers_share: f32,
+    speakers_seconds: f32,
+    damper: transcription_progress::EtaDamper,
 }
 
 #[derive(Clone)]
@@ -202,6 +213,7 @@ impl FileTranscriptionController {
             published_models: Default::default(),
             log_path,
             progress_window: Default::default(),
+            job_progress: Default::default(),
         }
     }
 
@@ -575,6 +587,39 @@ impl FileTranscriptionController {
 
         let progress_plan =
             self.progress_plan(resolved_model.as_ref(), request.source_file.duration_ms);
+        // Identifying speakers gets its own part of the bar and of the time left.
+        let call_channels = match &call {
+            Some((dir, sidecar)) if two_channel_call => {
+                1 + usize::from(sidecar.remote_path(dir).is_some())
+            }
+            _ => 1,
+        };
+        let identifies_speakers =
+            model_downloads::installed_diarization_package_path(&self.models_dir).is_some()
+                && if two_channel_call {
+                    // The other side's participants are told apart (Pro).
+                    call_channels == 2 && crate::license::is_pro(&self.db_path)
+                } else {
+                    should_run_post_process_diarization(
+                        diarization_enabled,
+                        resolved_model.as_ref(),
+                        request.source_file.duration_ms,
+                        request.speaker_count_hint,
+                    )
+                };
+        let speakers_seconds = if identifies_speakers {
+            transcription_progress::speakers_seconds(request.source_file.duration_ms.unwrap_or(0))
+        } else {
+            0.0
+        };
+        let text_seconds = progress_plan.expected_seconds() * call_channels as f32;
+        if let Ok(mut progress) = self.job_progress.lock() {
+            *progress = JobProgress {
+                speakers_share: speakers_seconds / (speakers_seconds + text_seconds).max(0.1),
+                speakers_seconds,
+                damper: Default::default(),
+            };
+        }
         self.update_status(
             &request.job_id,
             FileTranscriptionJobStage::Transcribing,
@@ -704,7 +749,7 @@ impl FileTranscriptionController {
             } else {
                 "Text ready"
             },
-            None,
+            standalone.then(|| self.overall_percent(100.0, 0.0)),
             request.source_file.duration_ms,
             request.source_file.duration_ms,
             None,
@@ -729,16 +774,11 @@ impl FileTranscriptionController {
             request.source_file.duration_ms,
             request.speaker_count_hint,
         ) {
-            self.update_status(
-                &request.job_id,
-                FileTranscriptionJobStage::Diarizing,
+            self.report_speakers_progress(
+                request,
                 "Text ready · Identifying speakers",
-                None,
-                request.source_file.duration_ms,
-                request.source_file.duration_ms,
-                None,
-                None,
-                None,
+                speaker_started,
+                started_at,
             )?;
             self.log_job(
                 &request.job_id,
@@ -759,7 +799,12 @@ impl FileTranscriptionController {
                     &worker_request,
                     Some(&control.cancelled),
                     || {
-                        self.refresh_diarization_activity(&request.job_id);
+                        let _ = self.report_speakers_progress(
+                            request,
+                            "Text ready · Identifying speakers",
+                            speaker_started,
+                            started_at,
+                        );
                     },
                 ) {
                     Ok(turns) => {
@@ -1037,17 +1082,9 @@ impl FileTranscriptionController {
                 remote_audio.as_ref(),
                 model_downloads::installed_diarization_package_path(&self.models_dir),
             ) {
-                self.update_status(
-                    &request.job_id,
-                    FileTranscriptionJobStage::Diarizing,
-                    "Text ready · Telling the other participants apart",
-                    None,
-                    request.source_file.duration_ms,
-                    request.source_file.duration_ms,
-                    None,
-                    None,
-                    None,
-                )?;
+                let speakers_started = Instant::now();
+                let text = "Text ready · Telling the other participants apart";
+                self.report_speakers_progress(request, text, speakers_started, started_at)?;
                 let worker_request = diarization_worker::WorkerRequest {
                     job_id: request.job_id.clone(),
                     audio_path: audio.path.clone(),
@@ -1062,7 +1099,14 @@ impl FileTranscriptionController {
                 match diarization_worker::run_subprocess_worker(
                     &worker_request,
                     Some(&control.cancelled),
-                    || self.refresh_diarization_activity(&request.job_id),
+                    || {
+                        let _ = self.report_speakers_progress(
+                            request,
+                            text,
+                            speakers_started,
+                            started_at,
+                        );
+                    },
                 ) {
                     Ok(turns) => {
                         if let Some(warning) =
@@ -1280,28 +1324,97 @@ impl FileTranscriptionController {
             Some(window) => window.offset + run * window.share,
             None => run,
         };
-        let pct = PREPARING_SHARE + (100.0 - PREPARING_SHARE) * transcription_pct / 100.0;
-        let processed_ms = request
-            .source_file
-            .duration_ms
-            .map(|total_ms| (total_ms as f64 * pct as f64 / 100.0) as i64);
-        // The bar moves with the expected time, so the time so far scales.
-        let eta_seconds = if transcription_pct > 0.0 {
-            let elapsed_secs = started_at.elapsed().as_secs_f64();
-            let remaining_pct = 100.0 - transcription_pct as f64;
-            Some((elapsed_secs * remaining_pct / transcription_pct as f64).ceil() as i64)
-        } else {
-            None
-        };
 
         let text = match window {
             Some(window) if step == Step::Transcribing => window.text,
             _ => step.label().to_string(),
         };
-        self.update_status(
-            &request.job_id,
+        self.report_progress(
+            request,
             FileTranscriptionJobStage::Transcribing,
             &text,
+            transcription_pct,
+            0.0,
+            started_at,
+        )
+    }
+
+    /// While the speakers are identified: the text part of the bar is full and
+    /// the speakers part moves on the expected time. The worker's heartbeat
+    /// calls this, so the watchdog still sees a stuck worker.
+    fn report_speakers_progress(
+        &self,
+        request: &FileTranscriptionRequest,
+        text: &str,
+        speakers_started: Instant,
+        started_at: Instant,
+    ) -> Result<()> {
+        let expected = self
+            .job_progress
+            .lock()
+            .map(|progress| progress.speakers_seconds)
+            .unwrap_or(0.0);
+        self.report_progress(
+            request,
+            FileTranscriptionJobStage::Diarizing,
+            text,
+            100.0,
+            transcription_progress::speakers_percent(expected, speakers_started.elapsed()),
+            started_at,
+        )
+    }
+
+    /// How far the work after preparing the audio has got (0–100), given how
+    /// far the text and identifying speakers have got (each 0–100).
+    fn done_percent(&self, transcription_pct: f32, speakers_pct: f32) -> f32 {
+        let share = self
+            .job_progress
+            .lock()
+            .map(|progress| progress.speakers_share)
+            .unwrap_or(0.0);
+        transcription_pct.clamp(0.0, 100.0) * (1.0 - share)
+            + speakers_pct.clamp(0.0, 100.0) * share
+    }
+
+    /// Where the whole bar stands (0–100), preparing the audio included.
+    fn overall_percent(&self, transcription_pct: f32, speakers_pct: f32) -> f32 {
+        let done = self.done_percent(transcription_pct, speakers_pct);
+        PREPARING_SHARE + (100.0 - PREPARING_SHARE) * done / 100.0
+    }
+
+    fn report_progress(
+        &self,
+        request: &FileTranscriptionRequest,
+        stage: FileTranscriptionJobStage,
+        text: &str,
+        transcription_pct: f32,
+        speakers_pct: f32,
+        started_at: Instant,
+    ) -> Result<()> {
+        let done = self.done_percent(transcription_pct, speakers_pct);
+        let pct = self.overall_percent(transcription_pct, speakers_pct);
+        let processed_ms = request.source_file.duration_ms.map(|total_ms| {
+            (total_ms as f64 * transcription_pct.clamp(0.0, 100.0) as f64 / 100.0) as i64
+        });
+        // The bar moves with the expected time, so the time so far scales;
+        // the damper keeps that from swinging when a chunk lands.
+        let eta_seconds = if done > 0.0 {
+            let elapsed_secs = started_at.elapsed().as_secs_f64();
+            let raw = elapsed_secs * (100.0 - done as f64) / done as f64;
+            let now = Instant::now();
+            let shown = self
+                .job_progress
+                .lock()
+                .map(|mut progress| progress.damper.update(raw, now))
+                .unwrap_or(raw);
+            Some(shown.ceil() as i64)
+        } else {
+            None
+        };
+        self.update_status(
+            &request.job_id,
+            stage,
+            text,
             Some(pct),
             processed_ms,
             request.source_file.duration_ms,
@@ -1413,26 +1526,6 @@ impl FileTranscriptionController {
                 break;
             }
         })
-    }
-
-    fn refresh_diarization_activity(&self, job_id: &str) {
-        let _status_update = self
-            .status_updates
-            .lock()
-            .expect("file transcription status update mutex poisoned");
-        let refreshed = {
-            let mut statuses = self
-                .statuses
-                .lock()
-                .expect("file transcription status mutex poisoned");
-            statuses
-                .get_mut(job_id)
-                .and_then(|status| refresh_diarization_status(status, chrono::Utc::now().timestamp_millis()))
-        };
-
-        if let Some(status) = refreshed {
-            self.emit_status(status);
-        }
     }
 
     fn update_status(
@@ -1688,17 +1781,6 @@ fn resolve_model_id_for_job(
     })
 }
 
-fn refresh_diarization_status(
-    status: &mut FileTranscriptionStatusEvent,
-    refreshed_at_ms: i64,
-) -> Option<FileTranscriptionStatusEvent> {
-    if !matches!(status.stage, FileTranscriptionJobStage::Diarizing) {
-        return None;
-    }
-    status.updated_at_ms = refreshed_at_ms;
-    Some(status.clone())
-}
-
 fn watchdog_expired(status: &FileTranscriptionStatusEvent, current_time_ms: i64) -> bool {
     current_time_ms - status.updated_at_ms > WATCHDOG_TIMEOUT_MS
 }
@@ -1761,22 +1843,6 @@ mod tests {
     }
 
     #[test]
-    fn diarization_activity_refreshes_only_the_timestamp() {
-        let mut current = status(FileTranscriptionJobStage::Diarizing, 10);
-        let refreshed = refresh_diarization_status(&mut current, 2_000).expect("refreshed");
-
-        assert_eq!(refreshed.updated_at_ms, 2_000);
-        assert_eq!(refreshed.status_text, "Identifying speakers locally...");
-        assert_eq!(refreshed.progress_percent, None);
-        assert_eq!(refreshed.processed_ms, Some(5_897_877));
-        assert_eq!(refreshed.total_ms, Some(5_897_877));
-        assert!(matches!(
-            refreshed.stage,
-            FileTranscriptionJobStage::Diarizing
-        ));
-    }
-
-    #[test]
     fn native_diarization_bypasses_standalone_post_process() {
         let mut model = InstalledModel {
             id: crate::model_metadata::MOSS_MODEL_ID.into(),
@@ -1815,25 +1881,10 @@ mod tests {
     }
 
     #[test]
-    fn late_heartbeat_does_not_revive_a_terminal_job() {
-        for stage in [
-            FileTranscriptionJobStage::Canceled,
-            FileTranscriptionJobStage::Failed,
-            FileTranscriptionJobStage::Completed,
-        ] {
-            let mut current = status(stage, 10);
-            assert!(refresh_diarization_status(&mut current, 2_000).is_none());
-            assert_eq!(current.updated_at_ms, 10);
-        }
-    }
-
-    #[test]
-    fn repeated_diarization_heartbeats_keep_a_long_job_fresh() {
-        let mut current = status(FileTranscriptionJobStage::Diarizing, 0);
-        for heartbeat_ms in (2_000..=300_000).step_by(2_000) {
-            let _ = refresh_diarization_status(&mut current, heartbeat_ms);
-            assert!(!watchdog_expired(&current, heartbeat_ms + 1_500));
-        }
+    fn the_watchdog_waits_for_a_silent_job() {
+        let current = status(FileTranscriptionJobStage::Diarizing, 10);
+        assert!(!watchdog_expired(&current, 10 + WATCHDOG_TIMEOUT_MS));
+        assert!(watchdog_expired(&current, 11 + WATCHDOG_TIMEOUT_MS));
     }
 
     #[test]

@@ -73,6 +73,21 @@ const PAUSE_SECONDS_PER_AUDIO_MINUTE: f32 = 0.3;
 /// Loading the voice model and embedding each chunk's speakers.
 const MATCHING_SECONDS: f32 = 3.0;
 const MATCHING_SECONDS_PER_AUDIO_MINUTE: f32 = 0.1;
+/// Identifying speakers after the text is ready (the diarization worker):
+/// 1.6 s for 20 s of audio, 7.5 s for a minute, 64 s for 8.2 minutes.
+const SPEAKERS_SECONDS: f32 = 0.5;
+const SPEAKERS_SECONDS_PER_AUDIO_MINUTE: f32 = 7.6;
+
+/// How long identifying the speakers of `audio_ms` of audio usually takes.
+pub fn speakers_seconds(audio_ms: i64) -> f32 {
+    SPEAKERS_SECONDS + audio_ms.max(0) as f32 / 60_000.0 * SPEAKERS_SECONDS_PER_AUDIO_MINUTE
+}
+
+/// How far identifying speakers has got (0–100) after `elapsed`. The worker
+/// only says it is alive, so this moves on the estimate.
+pub fn speakers_percent(expected_seconds: f32, elapsed: Duration) -> f32 {
+    100.0 * eased(elapsed.as_secs_f32() / expected_seconds.max(0.1))
+}
 
 /// Audio milliseconds per wall-clock millisecond before this Mac has
 /// transcribed a file with the model (measured on an M3 Pro).
@@ -154,6 +169,11 @@ impl Plan {
         }
     }
 
+    /// How long the whole worker run is expected to take.
+    pub fn expected_seconds(&self) -> f32 {
+        self.expected.iter().map(Duration::as_secs_f32).sum()
+    }
+
     /// Where the bar stands `elapsed` into `step`, given the model's own
     /// progress through the run (0–100, below 0 before it reported any).
     fn percent(&self, step: Step, elapsed: Duration, reported: i32) -> f32 {
@@ -223,6 +243,42 @@ impl Tracker {
             .shown
             .max(self.plan.percent(self.step, elapsed, reported));
         self.shown
+    }
+}
+
+/// Smooths the "about … left" estimate. The raw estimate jumps whenever a
+/// chunk finishes or a step takes longer than expected; shown as is, it
+/// swings back and forth. The damper counts the shown time down like a clock
+/// and only lets it drift toward the raw estimate, slower the longer the job:
+/// with ten minutes left a one-minute swing takes about a minute to come
+/// through, with thirty seconds left it comes through in a few seconds.
+#[derive(Debug, Clone, Default)]
+pub struct EtaDamper {
+    shown: Option<(f64, Instant)>,
+}
+
+impl EtaDamper {
+    /// Time constant: a tenth of the time left, between 3 s and 60 s.
+    const SHARE_OF_REMAINING: f64 = 0.1;
+    const MIN_SECONDS: f64 = 3.0;
+    const MAX_SECONDS: f64 = 60.0;
+
+    /// Takes the raw seconds left and gives the seconds to show.
+    pub fn update(&mut self, raw_seconds: f64, now: Instant) -> f64 {
+        let raw = raw_seconds.max(0.0);
+        let next = match self.shown {
+            None => raw,
+            Some((shown, at)) => {
+                let dt = now.saturating_duration_since(at).as_secs_f64();
+                let counted_down = (shown - dt).max(0.0);
+                let tau =
+                    (raw * Self::SHARE_OF_REMAINING).clamp(Self::MIN_SECONDS, Self::MAX_SECONDS);
+                let pull = 1.0 - (-dt / tau).exp();
+                counted_down + (raw - counted_down) * pull
+            }
+        };
+        self.shown = Some((next, now));
+        next
     }
 }
 
@@ -297,6 +353,46 @@ mod tests {
         let vibevoice = Plan::new("vibevoice-mlx", 8_900_000_000, 120_000, Some(1.71));
         assert!(vibevoice.expected[0] > Duration::from_secs(4));
         assert!(!vibevoice.reports_progress);
+    }
+
+    #[test]
+    fn the_damper_counts_down_and_absorbs_jumps() {
+        let start = Instant::now();
+        let mut damper = EtaDamper::default();
+        assert_eq!(damper.update(600.0, start), 600.0);
+        // The raw estimate agrees with the clock: the shown time just counts down.
+        let steady = damper.update(590.0, start + Duration::from_secs(10));
+        assert!((steady - 590.0).abs() < 0.01, "{steady}");
+        // A chunk finishes and the raw estimate drops by four minutes: one
+        // update a quarter second later barely moves it.
+        let jump = damper.update(350.0, start + Duration::from_millis(10_250));
+        assert!(jump > 585.0 && jump < 590.0, "{jump}");
+        // If the drop holds, the shown time follows within a few minutes.
+        let mut shown = jump;
+        for tick in 1..=480 {
+            let at = start + Duration::from_millis(10_250 + tick * 250);
+            shown = damper.update(350.0 - tick as f64 * 0.25, at);
+        }
+        assert!((shown - 230.0).abs() < 10.0, "{shown}");
+    }
+
+    #[test]
+    fn the_damper_follows_quickly_near_the_end() {
+        let start = Instant::now();
+        let mut damper = EtaDamper::default();
+        damper.update(10.0, start);
+        let mut shown = 0.0;
+        for tick in 1..=40 {
+            shown = damper.update(30.0, start + Duration::from_millis(tick * 250));
+        }
+        assert!(shown > 25.0, "{shown}");
+    }
+
+    #[test]
+    fn speakers_take_about_seven_seconds_a_minute() {
+        assert!((speakers_seconds(60_000) - 8.1).abs() < 0.01);
+        assert!(speakers_percent(8.0, Duration::from_secs(4)) > 49.0);
+        assert!(speakers_percent(8.0, Duration::from_secs(600)) < 100.0);
     }
 
     #[test]

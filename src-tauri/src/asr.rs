@@ -602,6 +602,10 @@ pub fn discover_installed_models(models_dir: &Path) -> Result<Vec<InstalledModel
 fn create_whisper_context(model: &InstalledModel, use_gpu: bool) -> Result<WhisperContext> {
     let context_params = WhisperContextParameters {
         use_gpu,
+        // About 20 % faster on Metal with the same accuracy (audit D1,
+        // 2026-11-10, M3 Pro). Turns off DTW token timestamps, which are not
+        // used. Left off on the CPU path, which was not measured.
+        flash_attn: use_gpu,
         ..WhisperContextParameters::default()
     };
     WhisperContext::new_with_params(&model.local_path, context_params)
@@ -1387,6 +1391,7 @@ fn run_whisper_with_state(
             patience: -1.0,
         }
     });
+    // Performance cores only made no difference on Metal (audit D1).
     let threads = std::thread::available_parallelism()
         .map(|value| value.get().min(8) as i32)
         .unwrap_or(4);

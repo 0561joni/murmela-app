@@ -725,7 +725,8 @@ export interface DictationOutputState {
 
 /** Murmela Pro license on this Mac. Activated once online, then checked only locally. */
 /** Pro: one year of updates. Lifetime: updates for good. */
-export type LicenseTier = "pro" | "lifetime";
+/** "trial": Pro until `proUntil` by the clock, from a friend's invite or a month of reward. */
+export type LicenseTier = "pro" | "lifetime" | "trial";
 
 export interface LicenseStatus {
   /** The Pro features are unlocked in this version of Murmela. */
@@ -734,6 +735,8 @@ export interface LicenseStatus {
   tier: LicenseTier | null;
   /** Last day (YYYY-MM-DD) whose releases a Pro key unlocks; null for Lifetime. */
   updatesUntil: string | null;
+  /** Last day (YYYY-MM-DD) of a trial, by the Mac's clock; null unless the tier is "trial". */
+  proUntil?: string | null;
   /** The day this version of Murmela was released (YYYY-MM-DD). */
   releaseDate: string;
   keyHint: string | null;

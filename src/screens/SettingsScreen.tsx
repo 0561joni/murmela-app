@@ -10,6 +10,7 @@ import {
 } from "../lib/formatting";
 import { ActionButton, Button, PageHeader } from "../components/Feedback";
 import { AboutSection } from "../components/AboutSection";
+import { InviteCard, REFERRALS_OPEN } from "../components/InviteCard";
 import { LicenseCard } from "../components/LicenseCard";
 import { NetworkActivityCard } from "../components/NetworkActivityCard";
 import { ProHint } from "../components/ProHint";
@@ -51,7 +52,9 @@ import {
   startRecordingSession,
   suspendShortcutCapture,
 } from "../lib/api";
-import { setMelaEnabled, useMelaEnabled } from "../lib/mela";
+import { setMelaEnabled, setMelaLook, useMelaEnabled, useMelaLook } from "../lib/mela";
+import { Mela } from "../components/Mela";
+import { openFeedback, useFeedback } from "../hooks/useFeedback";
 import { HelpHint } from "../components/HelpHint";
 import type {
   AppSettings,
@@ -113,6 +116,8 @@ export function SettingsScreen({
   onRunWelcomeSetup,
 }: SettingsScreenProps) {
   const melaEnabled = useMelaEnabled();
+  const melaLook = useMelaLook();
+  const insider = useFeedback().status?.insider ?? false;
   const [group, setGroup] = useState(initialSection);
   // The app can switch sections from outside, e.g. a Pro hint opening License.
   useEffect(() => setGroup(initialSection), [initialSection]);
@@ -794,7 +799,7 @@ export function SettingsScreen({
           [
             ["general", "General"],
             ["audio", "Dictation"],
-            ["languages", "Languages"],
+            ["translation", "Translation"],
             ["models", "Engines"],
             ["appearance", "Appearance & feedback"],
             ["advanced", "Advanced"],
@@ -1020,6 +1025,25 @@ export function SettingsScreen({
                 />
               </div>
             </div>
+          </article>
+          <article className="settings-card">
+            <label className="field-stack">
+              <span>Language you speak</span>
+              <select
+                value={settings.languageMode === "fixed" && settings.fixedLanguage ? settings.fixedLanguage : "auto"}
+                disabled={isSaving}
+                onChange={(event) => void handleLanguageChange(event.target.value)}
+              >
+                <option value="auto">Automatic (recommended)</option>
+                {SPOKEN_LANGUAGES.map(([code, name]) => (
+                  <option key={code} value={code}>{name}</option>
+                ))}
+              </select>
+            </label>
+            <p className="muted">
+              Automatic also follows you when you switch languages mid-sentence. Pick one if short dictations come out in the wrong language. MOSS and VibeVoice always detect the language themselves.
+            </p>
+            {fieldFeedback("languageMode")}
           </article>
           <article className="glass-subtle settings-card settings-card-wide" aria-label="Dictation shortcut">
             <div className="field-stack">
@@ -1255,35 +1279,16 @@ export function SettingsScreen({
       </section>
       <section
         className="settings-section"
-        hidden={group !== "languages"}
-        aria-label="Languages"
+        hidden={group !== "translation"}
+        aria-label="Translation"
       >
         <div className="settings-section-heading">
-          <h2>Languages</h2>
+          <h2>Translation</h2>
           <p className="muted">
-            The language you speak, and the languages Murmela can paste your words in.
+            Translate what you dictate, and text you select in any app. Everything runs on this Mac.
           </p>
         </div>
         <div className="settings-grid">
-          <article className="settings-card">
-            <label className="field-stack">
-              <span>Language you speak</span>
-              <select
-                value={settings.languageMode === "fixed" && settings.fixedLanguage ? settings.fixedLanguage : "auto"}
-                disabled={isSaving}
-                onChange={(event) => void handleLanguageChange(event.target.value)}
-              >
-                <option value="auto">Automatic (recommended)</option>
-                {SPOKEN_LANGUAGES.map(([code, name]) => (
-                  <option key={code} value={code}>{name}</option>
-                ))}
-              </select>
-            </label>
-            <p className="muted">
-              Automatic also follows you when you switch languages mid-sentence. Pick one if short dictations come out in the wrong language. MOSS and VibeVoice always detect the language themselves.
-            </p>
-            {fieldFeedback("languageMode")}
-          </article>
           {termsModelId ? (
             <GemmaTermsDialog
               onCancel={() => setTermsModelId(null)}
@@ -1295,9 +1300,9 @@ export function SettingsScreen({
               }}
             />
           ) : null}
-          <article className="glass-subtle settings-card settings-card-wide" aria-label="Translation">
+          <article className="glass-subtle settings-card settings-card-wide" aria-label="Translation engines">
             <h3>
-              Translation <span className="muted">· Preview</span>
+              Translation engines <span className="muted">· Preview</span>
               <HelpHint title="Which translation engine?" topic="translation engines">
                 <p>
                   Both are TranslateGemma by Google and run on this Mac. <strong>4B</strong> is the compact one: a
@@ -1996,6 +2001,52 @@ export function SettingsScreen({
                 </span>
               </div>
             </div>
+            {melaEnabled && !settings.seriousMode ? (
+              <div className="setting-row mela-look-row">
+                <div className="setting-copy">
+                  <p className="setting-title">Mela's look</p>
+                  <p className="muted">
+                    {insider ? (
+                      "Aurora is a thank-you for Murmela Insiders: everyone who sent feedback."
+                    ) : (
+                      <>
+                        Aurora is for Murmela Insiders.{" "}
+                        <button type="button" className="link-button" onClick={openFeedback}>
+                          Send feedback
+                        </button>{" "}
+                        once to unlock it.
+                      </>
+                    )}
+                  </p>
+                </div>
+                <div className="mela-look-choice" role="radiogroup" aria-label="Mela's look">
+                  {([
+                    ["crystal", "Crystal"],
+                    ["aurora", "Aurora"],
+                  ] as const).map(([value, title]) => {
+                    const checked = (insider ? melaLook : "crystal") === value;
+                    const locked = value === "aurora" && !insider;
+                    return (
+                      <button
+                        key={value}
+                        type="button"
+                        role="radio"
+                        aria-checked={checked}
+                        className="mela-look-option"
+                        disabled={locked}
+                        title={locked ? "Send feedback once to unlock Aurora" : undefined}
+                        onClick={() => setMelaLook(value)}
+                      >
+                        <span className="mela-look-preview">
+                          <Mela place="window" mood="idle" look={value} />
+                        </span>
+                        <span>{title}{locked ? " · Insiders" : ""}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
             <div className="setting-row">
               <div className="setting-copy">
                 <p className="setting-title">Murmelmeter</p>
@@ -2099,7 +2150,7 @@ export function SettingsScreen({
                   <div className="setting-copy">
                     <p className="setting-title">Keep Live dictation loaded</p>
                     <p className="muted">
-                      Ready the moment you press the shortcut. When off, the models load on each press and are released after a minute.
+                      Ready the moment you press the shortcut. On Macs with less than 16 GB of memory, they are released after 10 minutes without a dictation. When off, the models load on each press and are released after a minute.
                     </p>
                   </div>
                   <div className="setting-control">
@@ -2175,6 +2226,7 @@ export function SettingsScreen({
           <p className="muted">Pro or Lifetime on this Mac.</p>
         </div>
         {group === "license" ? <LicenseCard /> : null}
+        {group === "license" && REFERRALS_OPEN ? <InviteCard /> : null}
       </section>
       <section
         className="settings-section"

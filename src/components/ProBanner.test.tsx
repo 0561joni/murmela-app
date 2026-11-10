@@ -69,4 +69,21 @@ describe("ProBanner", () => {
     expect(apiMocks.openProPage).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: "Enter a new key" })).toBeTruthy();
   });
+
+  it("counts down a trial and says when it has ended", async () => {
+    const free = { pro: false, tier: null, updatesUntil: null, releaseDate: "2026-10-16", keyHint: null, licensedTo: null, activatedAt: null };
+    const until = new Date(Date.now() + 2 * 86_400_000);
+    const day = `${until.getFullYear()}-${String(until.getMonth() + 1).padStart(2, "0")}-${String(until.getDate()).padStart(2, "0")}`;
+    apiMocks.getLicenseStatus.mockResolvedValue({ ...free, pro: true, tier: "trial", proUntil: day });
+    const { unmount } = render(<ProBanner />);
+    expect(await screen.findByText("Pro trial · 3 days left.")).toBeTruthy();
+    unmount();
+    resetLicenseCache();
+    apiMocks.getLicenseStatus.mockResolvedValue({ ...free, tier: "trial", proUntil: "2026-01-31" });
+    render(<ProBanner />);
+    expect(await screen.findByText("Your Pro trial has ended.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Keep Pro" }));
+    expect(apiMocks.openProPage).toHaveBeenCalledTimes(1);
+  });
 });
+

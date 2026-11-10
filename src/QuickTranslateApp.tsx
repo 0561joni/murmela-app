@@ -558,7 +558,7 @@ export function QuickTranslateApp() {
           <ul className="quick-menu quick-pause-menu" aria-label="Pause">
             <li><button type="button" onClick={() => void pauseQuickTranslation(60)}>Pause for 1 hour</button></li>
             <li><button type="button" onClick={() => void pauseQuickTranslation(null)}>Turn off ⌘C twice</button></li>
-            <li className="quick-menu-hint">Turn it on again in Settings → Languages.</li>
+            <li className="quick-menu-hint">Turn it on again in Settings → Translation.</li>
           </ul>
         ) : null}
       </header>

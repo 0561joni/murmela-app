@@ -42,7 +42,11 @@ const DOUBLE_COPY_WINDOW: Duration = Duration::from_millis(700);
 /// Two clipboard changes closer than this come from an app writing twice, not
 /// from a person pressing ⌘C twice.
 const DOUBLE_COPY_MIN_GAP: Duration = Duration::from_millis(60);
+/// Clipboard check while ⌘C twice is on. It must stay this fast all the time:
+/// a slower check can see both copies of a quick ⌘C ⌘C as one change.
 const POLL_INTERVAL: Duration = Duration::from_millis(40);
+/// Clipboard check otherwise; only the "recently copied" record needs it.
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Clipboard changes this soon after Murmela wrote to it are its own.
 const OWN_WRITE_QUIET: Duration = Duration::from_millis(1500);
 /// Longer selections open on the Translate screen instead of the small panel.
@@ -134,7 +138,7 @@ struct Copied {
     bundle_id: Option<String>,
 }
 
-const FRONT_APP_INTERVAL: Duration = Duration::from_millis(400);
+const FRONT_APP_FALLBACK_INTERVAL: Duration = Duration::from_secs(2);
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
@@ -191,16 +195,36 @@ pub fn start(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    if let Ok(settings) = crate::storage::get_settings_from_db_path(&state.db_path) {
-        configure(&settings);
+    let settings = crate::storage::get_settings_from_db_path(&state.db_path).ok();
+    if let Some(settings) = &settings {
+        configure(settings);
     }
     STARTED.call_once(|| {
         let watcher = app.clone();
         thread::spawn(move || watch_clipboard(&watcher));
-        thread::spawn(watch_front_app);
-        // Load the panel's page now, so the first ⌘C ⌘C shows it at once.
-        let _ = ensure_panel(app);
+        watch_front_app();
+        if let Some(settings) = &settings {
+            sync_panel(app, settings);
+        }
     });
+}
+
+/// The panel's web view (its own WebKit process) is created only once quick
+/// translation is on, loaded ahead so the first ⌘C ⌘C shows it at once.
+///
+/// Switching the feature off only hides the panel. It is never destroyed
+/// while the app runs: `make_panel` swaps its window's class to an NSPanel
+/// subclass, and closing that window throws an Objective-C exception that
+/// aborts the app (seen 2026-11-10). Off at launch, it is never created.
+pub fn sync_panel(app: &AppHandle, settings: &AppSettings) {
+    if settings.quick_translate_enabled && crate::translation::platform_supported() {
+        if let Err(error) = ensure_panel(app) {
+            eprintln!("[quick-translate] could not prepare the panel: {error:#}");
+        }
+    } else if app.get_webview_window(PANEL_LABEL).is_some() {
+        hide_panel(app);
+        *lock(&SHOWN) = None;
+    }
 }
 
 /// Recognises "copy twice" from clipboard changes.
@@ -230,12 +254,24 @@ impl DoubleCopy {
     }
 }
 
+fn double_copy_on() -> bool {
+    CONFIG.read().map(|config| config.double_copy).unwrap_or(false)
+}
+
+fn poll_interval(double_copy: bool) -> Duration {
+    if double_copy {
+        POLL_INTERVAL
+    } else {
+        IDLE_POLL_INTERVAL
+    }
+}
+
 fn watch_clipboard(app: &AppHandle) {
     use objc2_app_kit::NSPasteboard;
     let mut seen = NSPasteboard::generalPasteboard().changeCount();
     let mut detector = DoubleCopy::default();
     loop {
-        thread::sleep(POLL_INTERVAL);
+        thread::sleep(poll_interval(double_copy_on()));
         let count = NSPasteboard::generalPasteboard().changeCount();
         if count == seen {
             continue;
@@ -254,7 +290,7 @@ fn watch_clipboard(app: &AppHandle) {
                 .as_ref()
                 .map(|front| if front.is_murmela() { String::new() } else { front.bundle_id.clone() }),
         });
-        if !CONFIG.read().map(|config| config.double_copy).unwrap_or(false) {
+        if !double_copy_on() {
             detector = DoubleCopy::default();
             continue;
         }
@@ -270,15 +306,28 @@ fn watch_clipboard(app: &AppHandle) {
 }
 
 /// Remembers the last app other than Murmela that was in front.
-fn watch_front_app() {
-    loop {
-        if let Some(front) = crate::insertion::frontmost_app() {
-            if !front.is_murmela() && !front.bundle_id.is_empty() {
-                *lock(&LAST_OTHER_APP) = Some(front);
-            }
-        }
-        thread::sleep(FRONT_APP_INTERVAL);
+fn remember_front_app(front: FrontmostApp) {
+    if !front.is_murmela() && !front.bundle_id.is_empty() {
+        *lock(&LAST_OTHER_APP) = Some(front);
     }
+}
+
+/// Keeps `LAST_OTHER_APP` current: from NSWorkspace's activation
+/// notification, or by checking every few seconds if that is unavailable.
+fn watch_front_app() {
+    if let Some(front) = crate::insertion::frontmost_app() {
+        remember_front_app(front);
+    }
+    if crate::insertion::observe_app_activation(remember_front_app) {
+        return;
+    }
+    eprintln!("[quick-translate] app activation observer unavailable; polling instead");
+    thread::spawn(|| loop {
+        thread::sleep(FRONT_APP_FALLBACK_INTERVAL);
+        if let Some(front) = crate::insertion::frontmost_app() {
+            remember_front_app(front);
+        }
+    });
 }
 
 /// The text the user copied within `max_age`, unless it came from Murmela, an

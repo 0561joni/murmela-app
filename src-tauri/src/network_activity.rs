@@ -1,9 +1,9 @@
 //! Every connection Murmela makes to the internet, and the only places it may go.
 //!
-//! Murmela works offline. It contacts three services, each for one reason that
+//! Murmela works offline. It contacts four services, each for one reason that
 //! Settings → General → Network activity lists: Hugging Face for model
-//! downloads, GitHub for the optional update check, and Lemon Squeezy to
-//! activate Murmela Pro. Every request goes through a [`Connection`], which
+//! downloads, GitHub for the optional update check, Lemon Squeezy to
+//! activate Murmela Pro, and murmela.com when the user sends feedback. Every request goes through a [`Connection`], which
 //! refuses any other host and writes one row to `network_activity` when it
 //! ends, also when it fails. A row holds the date, destination, purpose, size
 //! and outcome; never recordings, text, license keys or other personal data.
@@ -28,13 +28,15 @@ pub enum Destination {
     HuggingFace,
     GitHub,
     LemonSqueezy,
+    Murmela,
 }
 
 impl Destination {
-    pub const ALL: [Destination; 3] = [
+    pub const ALL: [Destination; 4] = [
         Destination::HuggingFace,
         Destination::GitHub,
         Destination::LemonSqueezy,
+        Destination::Murmela,
     ];
 
     fn key(self) -> &'static str {
@@ -42,6 +44,7 @@ impl Destination {
             Destination::HuggingFace => "hugging_face",
             Destination::GitHub => "github",
             Destination::LemonSqueezy => "lemon_squeezy",
+            Destination::Murmela => "murmela",
         }
     }
 
@@ -56,6 +59,7 @@ impl Destination {
             Destination::HuggingFace => "Hugging Face",
             Destination::GitHub => "GitHub",
             Destination::LemonSqueezy => "Lemon Squeezy",
+            Destination::Murmela => "murmela.com",
         }
     }
 
@@ -65,6 +69,7 @@ impl Destination {
             Destination::HuggingFace => "huggingface.co",
             Destination::GitHub => "github.com",
             Destination::LemonSqueezy => "api.lemonsqueezy.com",
+            Destination::Murmela => "murmela.com",
         }
     }
 
@@ -78,6 +83,9 @@ impl Destination {
             }
             Destination::LemonSqueezy => {
                 "Activates Murmela Pro once with your license key, and frees this Mac's slot if you deactivate it. Pro then works offline."
+            }
+            Destination::Murmela => {
+                "Sends the feedback you write, only when you press Send, with Murmela's version and plan. Asks for your invite link, with the address you give for rewards, only when you press Get my link. Nothing else, and never in the background."
             }
         }
     }
@@ -443,13 +451,17 @@ mod tests {
     }
 
     #[test]
-    fn exactly_three_destinations_are_listed() {
+    fn exactly_four_destinations_are_listed() {
         let listed = destinations();
         let hosts: Vec<_> = listed.iter().map(|destination| destination.host).collect();
         assert_eq!(
             hosts,
-            ["huggingface.co", "github.com", "api.lemonsqueezy.com"]
+            ["huggingface.co", "github.com", "api.lemonsqueezy.com", "murmela.com"]
         );
+        assert_eq!(crate::feedback::FEEDBACK_URL, "https://murmela.com/api/feedback");
+        assert!(Destination::Murmela.allows(crate::feedback::FEEDBACK_URL));
+        assert!(Destination::Murmela.allows(crate::referral::REFERRAL_URL));
+        assert!(!Destination::Murmela.allows("https://www.murmela.com/api/feedback"));
         assert!(listed
             .iter()
             .all(|destination| !destination.reason.is_empty()));
@@ -474,7 +486,7 @@ mod tests {
     /// Every network call site goes through `Connection`, so none can be left out of the log.
     #[test]
     fn every_network_call_site_goes_through_the_log() {
-        const CALL_SITES: [&str; 3] = ["license.rs", "model_downloads.rs", "updates.rs"];
+        const CALL_SITES: [&str; 5] = ["feedback.rs", "license.rs", "model_downloads.rs", "referral.rs", "updates.rs"];
         let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         let mut pending = vec![source_dir.clone()];

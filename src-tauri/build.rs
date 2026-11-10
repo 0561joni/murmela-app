@@ -1,9 +1,32 @@
 fn main() {
     // MACOSX_DEPLOYMENT_TARGET comes from .cargo/config.toml.
     build_qwen_asr();
+    link_clang_runtime();
     set_release_date();
 
     tauri_build::build()
+}
+
+/// ggml's Metal code (inside whisper-rs) uses `@available`, which needs
+/// `___isPlatformVersionAtLeast` from clang's runtime. With LTO in the release
+/// profile the linker no longer finds it on its own, so name the library here.
+/// Only pulled in where something needs it.
+fn link_clang_runtime() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
+    let Ok(output) = std::process::Command::new("xcrun")
+        .args(["clang", "--print-resource-dir"])
+        .output()
+    else {
+        return;
+    };
+    let resource_dir = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let darwin = std::path::Path::new(&resource_dir).join("lib/darwin");
+    if darwin.join("libclang_rt.osx.a").exists() {
+        println!("cargo:rustc-link-search=native={}", darwin.display());
+        println!("cargo:rustc-link-lib=static=clang_rt.osx");
+    }
 }
 
 /// The day this build is released, as `MURMELA_RELEASE_DATE` (YYYY-MM-DD). A Pro key

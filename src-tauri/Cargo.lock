@@ -2437,7 +2437,7 @@ dependencies = [
 
 [[package]]
 name = "murmela"
-version = "1.3.0"
+version = "1.3.3"
 dependencies = [
  "anyhow",
  "block2",
@@ -2456,6 +2456,7 @@ dependencies = [
  "objc2-foundation",
  "reqwest",
  "rusqlite",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

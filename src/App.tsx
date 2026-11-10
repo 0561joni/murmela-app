@@ -69,6 +69,8 @@ import type { QuickTranslateOpen } from "./lib/quickTranslateApi";
 import { AccessibilityExplainer } from "./components/AccessibilityExplainer";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { ProBanner } from "./components/ProBanner";
+import { FeedbackDialog, FeedbackPromptBanner } from "./components/FeedbackDialog";
+import { onOpenFeedback, openFeedback, useFeedback } from "./hooks/useFeedback";
 import { useUpdateStatus } from "./hooks/useUpdateStatus";
 import { activateFromLink, useLicense } from "./hooks/useLicense";
 import { onOpenLicenseSettings } from "./components/ProHint";
@@ -133,6 +135,9 @@ export function App() {
     anchor: HTMLElement | null;
   } | null>(null);
   const [screen, setScreen] = useState<ScreenId>("dictate");
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const { status: feedbackStatus } = useFeedback();
+  useEffect(() => onOpenFeedback(() => setFeedbackOpen(true)), []);
   const [settingsSection, setSettingsSection] = useState("general");
   const { pro } = useLicense();
   const [downloadCount, setDownloadCount] = useState(0);
@@ -398,12 +403,20 @@ export function App() {
     ) {
       return;
     }
-    const interval = window.setInterval(() => {
+    // Only while the window can be seen: dictating into another app must not
+    // keep the hidden main window busy. Catch up when it is shown again.
+    const refresh = () => {
+      if (document.visibilityState !== "visible") return;
       void getRecordingStatus()
         .then(setRecordingStatus)
         .catch(() => undefined);
-    }, 400);
-    return () => window.clearInterval(interval);
+    };
+    const interval = window.setInterval(refresh, 400);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", refresh);
+    };
   }, [recordingStatus?.state, quickDictationStatus?.state]);
 
   useEffect(() => {
@@ -609,6 +622,9 @@ export function App() {
             void getSettings().then(setSettings).catch(() => undefined);
           }),
         );
+
+        // "Send feedback…" in the menu bar menu.
+        unlisteners.push(await listen("open-feedback", () => openFeedback()));
 
         unlisteners.push(
           await listen<QuickTranslateOpen>("quick-translate-open", (event) => {
@@ -1040,7 +1056,7 @@ export function App() {
         await handleResolveAccessibility();
         return;
       }
-      setSettingsSection(item === "model" ? "models" : item === "translation" ? "languages" : "audio");
+      setSettingsSection(item === "model" ? "models" : item === "translation" ? "translation" : "audio");
       setScreen("settings");
     },
     [handleOpenMicrophoneSettings, handleRequestMicrophone, handleResolveAccessibility, readiness?.microphone],
@@ -1388,6 +1404,7 @@ export function App() {
   return (
     <div className="app-scene">
       <ToastStack toasts={toasts} onDismiss={dismissToast} onOpen={setScreen} />
+      {feedbackOpen ? <FeedbackDialog onClose={() => setFeedbackOpen(false)} /> : null}
       {firstRunOpen ? (
         <FirstRunSetup
           settings={settings}
@@ -1493,7 +1510,13 @@ export function App() {
           {mela ? <Mela place="window" mood={melaWindow.mood} flag={melaWindow.flag} /> : null}
           <div className="content-frame">
             <UpdateBanner status={updateStatus} />
-            <ProBanner hidden={screen === "settings" && settingsSection === "license"} />
+            {screen === "dictate" ? <FeedbackPromptBanner /> : null}
+            <ProBanner
+              hidden={
+                (screen === "settings" && settingsSection === "license") ||
+                (screen === "dictate" && Boolean(feedbackStatus?.promptDue))
+              }
+            />
             {!reviewTarget
               ? reviewJobs.filter(isReviewJobActive).map((job) => (
                   <div
@@ -1676,7 +1699,7 @@ export function App() {
                     dragging={isTranslateDragActive}
                     active={screen === "translate"}
                     onOpenSettings={() => {
-                      setSettingsSection("languages");
+                      setSettingsSection("translation");
                       setScreen("settings");
                     }}
                     onLibraryChanged={() => setTranslationsVersion((value) => value + 1)}

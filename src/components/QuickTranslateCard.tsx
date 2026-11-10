@@ -17,7 +17,7 @@ import type { AppSettings } from "../types/domain";
 const SUGGESTED_SHORTCUT = "Ctrl+Alt+T";
 
 /**
- * Settings → Languages: translating selected text in any app with ⌘C twice
+ * Settings → Translation: translating selected text in any app with ⌘C twice
  * (or a key combination), where the translation appears, the user's own
  * language, and apps where ⌘C twice stays an ordinary copy.
  */

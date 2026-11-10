@@ -171,6 +171,9 @@ impl DictationOverlayPayload {
     }
 }
 
+/// Overlay updates closer together than this are combined into one.
+const OVERLAY_COALESCE: std::time::Duration = std::time::Duration::from_millis(100);
+
 #[derive(Clone)]
 pub struct DesktopShellController {
     app: AppHandle,
@@ -180,6 +183,9 @@ pub struct DesktopShellController {
     /// (transcript id or "last", text) behind the tray's Recent dictations.
     tray_recents: Arc<Mutex<Vec<(String, String)>>>,
     overlay_dispatch_pending: Arc<AtomicBool>,
+    /// When the overlay was last updated on screen; later updates within
+    /// `OVERLAY_COALESCE` are combined.
+    overlay_applied_at: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 /// What the menu-bar icon shows: a red dot while listening, an amber dot
@@ -202,6 +208,7 @@ impl DesktopShellController {
             tray_activity: Arc::new(Mutex::new(TrayActivity::Idle)),
             tray_recents: Default::default(),
             overlay_dispatch_pending: Default::default(),
+            overlay_applied_at: Default::default(),
         })
     }
 
@@ -484,31 +491,44 @@ impl DesktopShellController {
         drop(current);
         self.dispatch_overlay(payload)
     }
+    /// Shows the latest payload. The first update after a quiet spell goes out
+    /// at once (the overlay appears without delay); updates that follow within
+    /// `OVERLAY_COALESCE` are combined, and the latest one is always applied.
     fn dispatch_overlay(&self, _payload: DictationOverlayPayload) -> Result<()> {
         if self.overlay_dispatch_pending.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        let wait = self
+            .overlay_applied_at
+            .lock()
+            .ok()
+            .and_then(|applied| *applied)
+            .map(|at| OVERLAY_COALESCE.saturating_sub(at.elapsed()))
+            .unwrap_or_default();
+        if wait.is_zero() {
+            self.apply_latest_overlay_on_main();
+            return Ok(());
+        }
         let shell = self.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            let apply = shell.clone();
-            if shell
-                .app
-                .run_on_main_thread(move || {
-                    apply
-                        .overlay_dispatch_pending
-                        .store(false, Ordering::SeqCst);
-                    let payload = apply.overlay_payload();
-                    let _ = apply.apply_overlay(payload);
-                })
-                .is_err()
-            {
-                shell
-                    .overlay_dispatch_pending
-                    .store(false, Ordering::SeqCst);
-            }
+            std::thread::sleep(wait);
+            shell.apply_latest_overlay_on_main();
         });
         Ok(())
+    }
+    fn apply_latest_overlay_on_main(&self) {
+        let apply = self.clone();
+        let scheduled = self.app.run_on_main_thread(move || {
+            apply.overlay_dispatch_pending.store(false, Ordering::SeqCst);
+            if let Ok(mut applied) = apply.overlay_applied_at.lock() {
+                *applied = Some(std::time::Instant::now());
+            }
+            let payload = apply.overlay_payload();
+            let _ = apply.apply_overlay(payload);
+        });
+        if scheduled.is_err() {
+            self.overlay_dispatch_pending.store(false, Ordering::SeqCst);
+        }
     }
     fn apply_overlay(&self, payload: DictationOverlayPayload) -> Result<()> {
         // Serialize window effects and recheck ownership on the main thread.
@@ -620,6 +640,9 @@ fn overlay_origin(position: (i32, i32), size: (u32, u32), scale: f64) -> (i32, i
     (x.round() as i32, y.round() as i32)
 }
 
+/// Asks the main window to open the Send feedback window (from the menu bar menu).
+pub const OPEN_FEEDBACK_EVENT: &str = "open-feedback";
+
 fn build_tray_menu(app: &AppHandle, recents: &[(String, String)]) -> Result<Menu<tauri::Wry>> {
     let mut recent_menu = SubmenuBuilder::new(app, "Recent dictations");
     if recents.is_empty() {
@@ -636,6 +659,8 @@ fn build_tray_menu(app: &AppHandle, recents: &[(String, String)]) -> Result<Menu
         .text("paste-last", "Paste last dictation")
         .text("copy-last", "Copy last dictation")
         .item(&recent_menu.build()?)
+        .separator()
+        .text("feedback", "Send feedback…")
         .separator()
         .text("show", "Open Murmela")
         .text("quit", "Quit Murmela")
@@ -697,6 +722,10 @@ fn build_tray_icon(app: &AppHandle) -> Result<TrayIcon> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => {
                 let _ = show_main_window(app);
+            }
+            "feedback" => {
+                let _ = show_main_window(app);
+                let _ = app.emit(OPEN_FEEDBACK_EVENT, ());
             }
             "quit" => crate::shutdown::request_exit(app, crate::shutdown::ExitAction::Quit),
             "paste-last" => with_dictation_controller(app, |controller| {

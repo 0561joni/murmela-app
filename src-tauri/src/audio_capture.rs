@@ -665,13 +665,22 @@ impl RecordingController {
 
 fn process_worker_commands(worker: &mut RecordingWorkerState, receiver: Receiver<WorkerCommand>) {
     loop {
-        let command = match receiver.recv_timeout(Duration::from_millis(250)) {
-            Ok(command) => command,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                worker.expire_armed();
-                continue;
+        // Only an armed microphone needs a timer (to close it after
+        // `ARMED_LIFETIME`); otherwise sleep until a command arrives.
+        let command = if worker.armed.is_some() {
+            match receiver.recv_timeout(Duration::from_millis(250)) {
+                Ok(command) => command,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    worker.expire_armed();
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        } else {
+            match receiver.recv() {
+                Ok(command) => command,
+                Err(mpsc::RecvError) => break,
+            }
         };
         match command {
             WorkerCommand::Arm => worker.arm(),
@@ -825,11 +834,17 @@ fn open_input_segment(preferred: Option<String>, cache: &InputCache) -> Result<A
     segment
 }
 
+/// Seconds of audio the capture buffer holds before it first has to grow.
+const RESERVED_SECONDS: usize = 30;
+
 fn create_input_segment(input: &ResolvedInput) -> Result<ActiveRecordingSegment> {
     let input_sample_rate_hz = input.config.sample_rate();
     let input_channels = input.config.channels();
     let stream_config: StreamConfig = input.config.clone().into();
-    let samples = Arc::new(Mutex::new(Vec::new()));
+    // Room for the first 30 s, so a typical dictation never grows (and
+    // copies) the buffer inside the real-time audio callback.
+    let reserved = input_sample_rate_hz as usize * input_channels.max(1) as usize * RESERVED_SECONDS;
+    let samples = Arc::new(Mutex::new(Vec::with_capacity(reserved)));
     let sample_limit = Arc::new(AtomicUsize::new(usize::MAX));
     let input_level = Arc::new(Mutex::new(0.0));
     let error_message = Arc::new(Mutex::new(None));
@@ -1010,11 +1025,11 @@ fn build_input_stream(
                 let samples = Arc::clone(&samples);
                 let input_level = Arc::clone(&input_level);
                 let sample_limit = sample_limit.clone();
+                // Reused: no allocation per callback on the audio thread.
+                let mut converted = Vec::<f32>::new();
                 move |data: &[i16], _| {
-                    let converted = data
-                        .iter()
-                        .map(|sample| *sample as f32 / i16::MAX as f32)
-                        .collect::<Vec<_>>();
+                    converted.clear();
+                    converted.extend(data.iter().map(|sample| *sample as f32 / i16::MAX as f32));
                     append_samples(&converted, &samples, &input_level, &sample_limit);
                 }
             },
@@ -1030,11 +1045,10 @@ fn build_input_stream(
                 let samples = Arc::clone(&samples);
                 let input_level = Arc::clone(&input_level);
                 let sample_limit = sample_limit.clone();
+                let mut converted = Vec::<f32>::new();
                 move |data: &[u16], _| {
-                    let converted = data
-                        .iter()
-                        .map(|sample| (*sample as f32 / u16::MAX as f32) * 2.0 - 1.0)
-                        .collect::<Vec<_>>();
+                    converted.clear();
+                    converted.extend(data.iter().map(|sample| (*sample as f32 / u16::MAX as f32) * 2.0 - 1.0));
                     append_samples(&converted, &samples, &input_level, &sample_limit);
                 }
             },

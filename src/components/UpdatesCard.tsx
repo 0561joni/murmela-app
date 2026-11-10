@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { openFeedback, useFeedback } from "../hooks/useFeedback";
 import { useUpdateStatus } from "../hooks/useUpdateStatus";
 import { downloadUpdate } from "../lib/api";
 import { describeError, formatCalendarDay } from "../lib/formatting";
@@ -39,7 +40,24 @@ export function UpdatesCard({
   onToggleAutoUpdate: () => void;
 }) {
   const { status, checkNow } = useUpdateStatus();
+  const feedback = useFeedback();
   const [error, setError] = useState<string | null>(null);
+  const [savingEarly, setSavingEarly] = useState(false);
+  const insider = feedback.status?.insider ?? false;
+  const earlyAccess = feedback.status?.insiderUpdates ?? false;
+
+  async function toggleEarlyAccess() {
+    setError(null);
+    setSavingEarly(true);
+    try {
+      await feedback.setInsiderUpdates(!earlyAccess);
+      if (!earlyAccess && autoUpdateEnabled) await checkNow();
+    } catch (reason) {
+      setError(describeError(reason, "Early access couldn't be changed."));
+    } finally {
+      setSavingEarly(false);
+    }
+  }
   const busy = status?.state === "checking" || status?.state === "downloading";
 
   const available = status?.state === "available";
@@ -78,6 +96,40 @@ export function UpdatesCard({
           </button>
           <span className="setting-state">{autoUpdateEnabled ? "On" : "Off"}</span>
         </div>
+      </div>
+      <div className="setting-row">
+        <div className="setting-copy">
+          <p className="setting-title">Early access (Murmela Insiders)</p>
+          {insider ? (
+            <p className="muted">
+              Get new features before everyone else, as a thank-you for your feedback. Early-access versions are
+              tested, but may have rough edges. Turn it off to go back to regular releases with the next update.
+            </p>
+          ) : (
+            <p className="muted">
+              For everyone who has sent feedback.{" "}
+              <button type="button" className="link-button" onClick={openFeedback}>
+                Send feedback
+              </button>{" "}
+              to unlock it.
+            </p>
+          )}
+        </div>
+        {insider ? (
+          <div className="setting-control">
+            <button
+              disabled={savingEarly}
+              aria-label="Early access"
+              type="button"
+              className={earlyAccess ? "switch-button is-on" : "switch-button"}
+              aria-pressed={earlyAccess}
+              onClick={() => void toggleEarlyAccess()}
+            >
+              <span className="switch-thumb" />
+            </button>
+            <span className="setting-state">{earlyAccess ? "On" : "Off"}</span>
+          </div>
+        ) : null}
       </div>
       <div className="setting-row">
         <div className="setting-copy">

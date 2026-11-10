@@ -31,6 +31,9 @@ use crate::network_activity::{self, Destination, Outcome};
 pub const UPDATE_STATUS_EVENT: &str = "update-status";
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(60);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Early-access builds for Murmela Insiders (people who sent feedback, see feedback.rs). The release script
+/// (`npm run release:mac -- --insiders`) publishes a prerelease and replaces this file on the `insiders` release.
+pub const INSIDER_FEED: &str = "https://github.com/0561joni/murmela-releases/releases/download/insiders/latest.json";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -202,8 +205,12 @@ async fn find_newer_release(app: &AppHandle, updates: &Updates) -> Result<bool> 
         .try_state::<AppState>()
         .map(|state| state.db_path.clone())
         .context("the network activity log is unavailable")?;
-    let mut connection =
-        network_activity::Connection::begin(&db_path, Destination::GitHub, "Update check");
+    let insider = crate::feedback::insider_updates(&db_path);
+    let mut connection = network_activity::Connection::begin(
+        &db_path,
+        Destination::GitHub,
+        if insider { "Update check (early access)" } else { "Update check" },
+    );
     let endpoints = feed_urls(app);
     if endpoints.is_empty() {
         return Err(anyhow!("no release feed is configured"));
@@ -211,12 +218,33 @@ async fn find_newer_release(app: &AppHandle, updates: &Updates) -> Result<bool> 
     for endpoint in endpoints {
         connection.record_request(&endpoint)?;
     }
-    let found = app
+    let mut found = app
         .updater()
         .context("updater unavailable")?
         .check()
         .await
         .context("could not read the release feed")?;
+    if insider {
+        // Insiders also read the early-access feed and get whichever release is newer, so a stable
+        // release that overtakes the last early-access build still arrives.
+        connection.record_request(INSIDER_FEED)?;
+        let early = app
+            .updater_builder()
+            .endpoints(vec![INSIDER_FEED.parse().context("early-access feed URL")?])
+            .context("early-access feed")?
+            .build()
+            .context("updater unavailable")?
+            .check()
+            .await;
+        match early {
+            Ok(Some(early)) if newer_than(&early.version, found.as_ref().map(|update| update.version.as_str())) => {
+                found = Some(early);
+            }
+            Ok(_) => {}
+            // No early-access release published yet (or the feed is down): the stable answer stands.
+            Err(error) => eprintln!("[updates] early-access feed unavailable: {error:#}"),
+        }
+    }
     connection.finish(Outcome::Completed);
     let Some(update) = found else {
         return Ok(false);
@@ -396,6 +424,16 @@ fn install_pending(app: &AppHandle) -> Result<bool> {
 }
 
 /// The release feeds from `plugins.updater.endpoints` in tauri.conf.json.
+/// `candidate` is a newer release than `current` (no current release counts as older).
+fn newer_than(candidate: &str, current: Option<&str>) -> bool {
+    let parse = |version: &str| semver::Version::parse(version.trim_start_matches('v')).ok();
+    match (parse(candidate), current.and_then(parse)) {
+        (Some(candidate), Some(current)) => candidate > current,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
 fn feed_urls(app: &AppHandle) -> Vec<String> {
     app.config()
         .plugins
@@ -412,3 +450,22 @@ fn feed_urls(app: &AppHandle) -> Vec<String> {
         .unwrap_or_default()
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insiders_get_whichever_release_is_newer() {
+        assert!(newer_than("1.4.0-beta.1", Some("1.3.1")));
+        assert!(!newer_than("1.4.0-beta.1", Some("1.4.0")), "the stable release overtakes the beta");
+        assert!(newer_than("1.4.0-beta.2", Some("1.4.0-beta.1")));
+        assert!(newer_than("v1.4.0", None));
+        assert!(!newer_than("not a version", None));
+    }
+
+    #[test]
+    fn the_early_access_feed_is_on_github() {
+        assert!(Destination::GitHub.allows(INSIDER_FEED));
+    }
+}

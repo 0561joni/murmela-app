@@ -62,10 +62,6 @@ export async function listenQuickTranslation(callback: (request: QuickTranslateR
   if (!desktop()) return () => {};
   return listen<QuickTranslateRequest>("quick-translate-request", (event) => callback(event.payload));
 }
-export async function listenQuickTranslateOpen(callback: (request: QuickTranslateOpen) => void) {
-  if (!desktop()) return () => {};
-  return listen<QuickTranslateOpen>("quick-translate-open", (event) => callback(event.payload));
-}
 export async function closeQuickTranslation() {
   if (!desktop()) return;
   await invoke("quick_translate_close");

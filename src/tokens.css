@@ -35,7 +35,6 @@
   /* Neutrals: Apple system backgrounds and labels */
   --color-window: #ffffff;
   --color-canvas: #ffffff;
-  --color-sidebar: transparent;
   --color-subtle: #f5f5f7;
   --color-grouped: #f5f5f7;
   --color-grouped-inset: #ffffff;
@@ -62,7 +61,6 @@
 
   /* Accent: live audio only (meter, Listening, live text) */
   --color-live: #0a7fb0;
-  --color-live-tint: rgb(50 173 230 / 12%);
 
   /* Status: Apple's accessible system colours */
   --color-success: #248a3d;
@@ -85,16 +83,13 @@
   --glass-filter-strong: blur(40px) saturate(200%);
   --glass-rim: inset 0 1px 0 rgb(255 255 255 / 90%), inset 0 0 0 0.5px rgb(255 255 255 / 60%), inset 0 -1px 1px rgb(255 255 255 / 30%);
   --glass-edge: 0 0 0 0.5px rgb(0 0 0 / 10%);
-  --glass-specular: linear-gradient(150deg, rgb(255 255 255 / 95%) 0%, rgb(255 255 255 / 20%) 28%, rgb(255 255 255 / 0%) 50%, rgb(255 255 255 / 20%) 78%, rgb(255 255 255 / 70%) 100%);
   --shadow-glass: var(--glass-rim), var(--glass-edge), 0 8px 28px -10px rgb(0 0 0 / 18%), 0 2px 6px -3px rgb(0 0 0 / 10%);
   --shadow-glass-control: var(--glass-rim), 0 0 0 0.5px rgb(0 0 0 / 12%), 0 1px 2px rgb(0 0 0 / 8%), 0 2px 8px -4px rgb(0 0 0 / 10%);
 
   /* Typography: San Francisco, as macOS sets it (offline app, no web fonts) */
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
   --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", sans-serif;
-  --font-rounded: ui-rounded, "SF Pro Rounded", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
-  --text-display: 700 30px/36px var(--font-display);
   --text-title: 700 22px/28px var(--font-display);
   --text-heading: 700 17px/22px var(--font-display);
   --text-section: 600 13px/18px var(--font-sans);
@@ -140,9 +135,7 @@
   --radius-full: 999px;
 
   /* Elevation: soft, neutral */
-  --shadow-hairline: 0 0 0 0.5px rgb(0 0 0 / 10%), 0 1px 1px rgb(0 0 0 / 4%);
   --shadow-card: 0 0 0 0.5px rgb(0 0 0 / 5%);
-  --shadow-panel-inset: none;
   --shadow-pop: var(--glass-rim), 0 0 0 0.5px rgb(0 0 0 / 12%), 0 18px 50px -12px rgb(0 0 0 / 28%), 0 4px 12px -4px rgb(0 0 0 / 10%);
   --shadow-primary: inset 0 1px 0 rgb(255 255 255 / 28%), inset 0 0 0 0.5px rgb(0 0 0 / 6%), 0 1px 2px rgb(0 60 160 / 20%), 0 4px 12px -4px rgb(0 113 227 / 45%);
   --shadow-orb: 0 18px 40px -14px rgb(60 76 240 / 60%), 0 4px 10px -4px rgb(60 76 240 / 35%), inset 0 1px 1px rgb(255 255 255 / 45%), inset 0 -10px 24px rgb(40 20 140 / 18%);
@@ -182,7 +175,6 @@
   --color-primary-tint: rgb(10 132 255 / 20%);
   --color-on-primary: #ffffff;
   --color-live: #64d2ff;
-  --color-live-tint: rgb(100 210 255 / 14%);
   --color-success: #30d158;
   --color-success-tint: rgb(48 209 88 / 16%);
   --color-warning: #ffb340;
@@ -198,10 +190,8 @@
   --glass-tint-sidebar: rgb(44 44 48 / 62%);
   --glass-rim: inset 0 1px 0 rgb(255 255 255 / 18%), inset 0 0 0 0.5px rgb(255 255 255 / 10%), inset 0 -1px 1px rgb(255 255 255 / 5%);
   --glass-edge: 0 0 0 0.5px rgb(0 0 0 / 60%);
-  --glass-specular: linear-gradient(150deg, rgb(255 255 255 / 38%) 0%, rgb(255 255 255 / 6%) 28%, rgb(255 255 255 / 0%) 50%, rgb(255 255 255 / 6%) 78%, rgb(255 255 255 / 24%) 100%);
   --shadow-glass: var(--glass-rim), var(--glass-edge), 0 10px 32px -10px rgb(0 0 0 / 60%), 0 2px 6px -3px rgb(0 0 0 / 40%);
   --shadow-glass-control: var(--glass-rim), 0 0 0 0.5px rgb(0 0 0 / 40%), 0 1px 2px rgb(0 0 0 / 30%);
-  --shadow-hairline: 0 0 0 0.5px rgb(255 255 255 / 10%);
   --shadow-card: 0 0 0 0.5px rgb(255 255 255 / 6%);
   --shadow-pop: var(--glass-rim), 0 0 0 0.5px rgb(0 0 0 / 60%), 0 20px 56px -12px rgb(0 0 0 / 70%);
   --shadow-primary: inset 0 1px 0 rgb(255 255 255 / 25%), 0 1px 2px rgb(0 0 0 / 30%), 0 4px 14px -4px rgb(10 132 255 / 45%);
@@ -232,7 +222,6 @@
 :root[data-theme="dark"] {
   --canvas: var(--color-canvas);
   --surface: var(--color-canvas);
-  --surface-raised: var(--color-canvas);
   --surface-subtle: var(--color-subtle);
   --text-primary: var(--color-text);
   --text-secondary: var(--color-text-2);
@@ -245,6 +234,5 @@
   --accent-warn: var(--color-warning);
   --accent-error: var(--color-error);
   --error-tint: var(--color-error-tint);
-  --shadow-panel: var(--shadow-pop);
   --radius-md: var(--radius-lg);
 }

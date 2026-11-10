@@ -87,6 +87,8 @@ CREATE TABLE IF NOT EXISTS transcript_segments (
   FOREIGN KEY (transcript_id) REFERENCES transcripts(id) ON DELETE CASCADE
 );
 
+CREATE INDEX IF NOT EXISTS idx_transcript_segments_order ON transcript_segments(transcript_id, segment_order);
+
 CREATE TABLE IF NOT EXISTS transcript_speakers (
   transcript_id TEXT NOT NULL,
   speaker_id TEXT NOT NULL,
@@ -122,6 +124,8 @@ CREATE TABLE IF NOT EXISTS source_files (
   sha256 TEXT NOT NULL,
   FOREIGN KEY (transcript_id) REFERENCES transcripts(id) ON DELETE CASCADE
 );
+
+CREATE INDEX IF NOT EXISTS idx_source_files_transcript ON source_files(transcript_id);
 
 CREATE TABLE IF NOT EXISTS transcript_translations (
   transcript_id TEXT PRIMARY KEY REFERENCES transcripts(id) ON DELETE CASCADE,
@@ -173,6 +177,8 @@ CREATE TABLE IF NOT EXISTS custom_vocabulary_aliases (
   normalized_alias TEXT NOT NULL UNIQUE,
   FOREIGN KEY (term_id) REFERENCES custom_vocabulary_terms(id) ON DELETE CASCADE
 );
+
+CREATE INDEX IF NOT EXISTS idx_vocabulary_aliases_term ON custom_vocabulary_aliases(term_id);
 
 CREATE TABLE IF NOT EXISTS file_transcription_model_performance (
   model_id TEXT PRIMARY KEY,

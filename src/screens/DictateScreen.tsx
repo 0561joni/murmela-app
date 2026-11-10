@@ -123,6 +123,11 @@ export function DictateScreen(props: Props) {
     let disposed = false;
     let timer = 0;
     const poll = async () => {
+      // Hidden window: stop until `visibilitychange` starts it again.
+      if (document.visibilityState !== "visible") {
+        timer = 0;
+        return;
+      }
       try {
         const next = await getRecordingInputLevel();
         if (!disposed) {
@@ -137,10 +142,19 @@ export function DictateScreen(props: Props) {
       }
       if (!disposed) timer = window.setTimeout(poll, 100);
     };
+    const resume = () => {
+      if (!disposed && !timer && document.visibilityState === "visible") {
+        timer = -1; // Running; the poll sets the real id.
+        void poll();
+      }
+    };
+    timer = -1;
     void poll();
+    document.addEventListener("visibilitychange", resume);
     return () => {
       disposed = true;
       window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", resume);
     };
   }, [listening]);
 

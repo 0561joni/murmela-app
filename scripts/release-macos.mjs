@@ -3,6 +3,7 @@
 //   npm run release:mac            build, notarize, upload
 //   npm run release:mac -- --dry-run      everything except the upload
 //   npm run release:mac -- --skip-build   reuse the last build (e.g. after a failed upload)
+//   npm run release:mac -- --insiders     an early-access build for Murmela Insiders (version like 1.4.0-beta.1)
 //
 // Steps: check the version and git state, build and notarize (via
 // build-macos-dmg.mjs), pack the app for the in-app updater and sign it with
@@ -10,6 +11,11 @@
 // DMG (versioned and as Murmela.dmg for the website's download link), the
 // update archive and latest.json. Installed copies read latest.json from
 // `releases/latest/download/`, so publishing is what ships the update.
+//
+// With --insiders the release is a GitHub prerelease, which `releases/latest` and the website's
+// download link skip, and its latest.json also replaces the one on the rolling `insiders` release.
+// Only people who sent feedback and turned on early access read that feed (src-tauri/src/updates.rs).
+// They get whichever is newer, so the next regular release overtakes the beta by itself.
 //
 // Needs: the Developer ID certificate and notarytool profile (see
 // build-macos-dmg.mjs), the updater key at ~/.tauri/murmela-updater.key with
@@ -25,6 +31,8 @@ const rootDir = process.cwd();
 const args = new Set(process.argv.slice(2));
 const dryRun = args.has("--dry-run");
 const skipBuild = args.has("--skip-build");
+const insiders = args.has("--insiders");
+const INSIDERS_TAG = "insiders";
 
 const tauriConfig = JSON.parse(readFileSync(join(rootDir, "src-tauri", "tauri.conf.json"), "utf8"));
 const { productName, version } = tauriConfig;
@@ -74,6 +82,9 @@ function checkPreconditions() {
         "Set the same new version in all three before releasing.",
     );
   }
+  const prerelease = version.includes("-");
+  if (insiders && !prerelease) fail(`An early-access build needs a prerelease version such as ${version}-beta.1.`);
+  if (!insiders && prerelease) fail(`${version} is a prerelease version. Publish it with --insiders, or drop the suffix.`);
   if (!dryRun && capture("git", ["status", "--porcelain"]).stdout) {
     fail("Commit or stash your changes first, so the release matches a commit.");
   }
@@ -135,7 +146,9 @@ function writeLatestJson(signature, headline) {
 
 checkPreconditions();
 const notes = releaseNotes();
-console.log(`Releasing ${productName} ${version}: ${notes.headline}${dryRun ? " (dry run)" : ""}`);
+console.log(
+  `Releasing ${productName} ${version}${insiders ? " for Insiders" : ""}: ${notes.headline}${dryRun ? " (dry run)" : ""}`,
+);
 
 if (!skipBuild) {
   run("npm", ["run", "tauri", "build"], { env: { ...process.env, MURMELA_RELEASE_DATE: releaseDate } });
@@ -151,7 +164,10 @@ copyFileSync(dmgPath, versionedDmg);
 copyFileSync(dmgPath, stableDmg);
 const notesPath = join(outDir, "notes.md");
 writeFileSync(notesPath, `${notes.body}\n`);
-const assets = [versionedDmg, stableDmg, archivePath, `${archivePath}.sig`, latestJsonPath];
+// The website's download link reads Murmela.dmg from the latest regular release; an early-access build has none.
+const assets = insiders
+  ? [versionedDmg, archivePath, `${archivePath}.sig`, latestJsonPath]
+  : [versionedDmg, stableDmg, archivePath, `${archivePath}.sig`, latestJsonPath];
 
 if (dryRun) {
   console.log(`\nDry run complete. Release files in ${outDir}:`);
@@ -164,8 +180,20 @@ run("gh", [
   "--repo", RELEASES_REPO,
   "--title", `${productName} ${version}`,
   "--notes-file", notesPath,
-  "--latest",
+  insiders ? "--prerelease" : "--latest",
 ]);
+if (insiders) {
+  if (!capture("gh", ["release", "view", INSIDERS_TAG, "--repo", RELEASES_REPO]).ok) {
+    run("gh", [
+      "release", "create", INSIDERS_TAG,
+      "--repo", RELEASES_REPO,
+      "--prerelease",
+      "--title", "Murmela early access feed",
+      "--notes", "Holds latest.json for Murmela Insiders' early-access updates. Not a download.",
+    ]);
+  }
+  run("gh", ["release", "upload", INSIDERS_TAG, latestJsonPath, "--clobber", "--repo", RELEASES_REPO]);
+}
 if (!capture("git", ["rev-parse", "-q", "--verify", `refs/tags/${tag}`]).ok) {
   run("git", ["tag", "-a", tag, "-m", `${productName} ${version}`]);
 }

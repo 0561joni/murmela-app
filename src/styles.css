@@ -301,13 +301,10 @@ svg {
 }
 /* Floating Liquid Glass: menus, popovers, sheets and toasts hover above the
    content as translucent, blurred material with a specular rim. */
-.liquid-glass,
 .model-info-dialog,
 .modal-panel,
 .review-dialog,
 .toast-chip,
-.export-format-menu,
-.retry-speakers-popover,
 .model-picker-panel,
 .alternatives-menu,
 .help-popover {
@@ -2706,6 +2703,86 @@ summary {
   justify-content: flex-end;
   gap: var(--space-2);
 }
+.feedback-dialog {
+  display: grid;
+  gap: var(--space-3);
+}
+.feedback-dialog h2 {
+  margin: 0;
+}
+.feedback-field {
+  display: grid;
+  gap: var(--space-1);
+  font-weight: var(--weight-medium);
+}
+.feedback-field textarea {
+  resize: vertical;
+  min-height: 110px;
+}
+.feedback-reward {
+  color: var(--color-text);
+  font-weight: var(--weight-medium);
+}
+.feedback-privacy {
+  font: var(--text-small);
+}
+.feedback-insider {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius);
+  background: var(--color-subtle);
+}
+.mela-look-choice {
+  display: flex;
+  gap: var(--space-2);
+}
+.mela-look-option {
+  display: grid;
+  justify-items: center;
+  gap: var(--space-1);
+  min-width: 92px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.mela-look-option[aria-checked="true"] {
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 1px var(--color-primary);
+}
+.mela-look-option:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+.mela-look-preview {
+  display: grid;
+  place-items: center;
+  height: 52px;
+}
+.feedback-aurora {
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: var(--space-3);
+}
+.feedback-aurora-mela {
+  display: grid;
+  place-items: center;
+  width: 48px;
+}
+.feedback-aurora-mela .mela-window {
+  position: relative;
+  inset: auto;
+  width: 44px;
+  z-index: auto;
+}
+.about-thanks {
+  margin-top: var(--space-2);
+}
 .model-info-description {
   color: var(--text-secondary);
   font-size: 13px;
@@ -4696,6 +4773,19 @@ html.overlay-window body {
 }
 .license-fineprint {
   font-size: var(--text-small);
+}
+.license-input-row input#invite-email,
+.license-input-row input#invite-name {
+  font-family: inherit;
+}
+.license-input-row input#invite-name {
+  flex: 0 1 11rem;
+}
+.invite-link {
+  font-family: var(--font-mono);
+  color: var(--color-text);
+  -webkit-user-select: text;
+  user-select: text;
 }
 .pro-banner {
   display: flex;

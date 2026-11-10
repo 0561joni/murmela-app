@@ -18,8 +18,30 @@ function today() {
   return new Date().toISOString().slice(0, 10);
 }
 
+/** Whole days from today (local) to `day` (YYYY-MM-DD), counting `day` itself: 1 on the last day. */
+export function daysLeft(day: string, now = new Date()) {
+  const end = new Date(`${day}T00:00:00`);
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  return Math.round((end.getTime() - start.getTime()) / 86_400_000) + 1;
+}
+
 /** What the key on this Mac means for updates, as a title and an explanation. */
 function describeUpdates(status: LicenseStatus): { title: string; detail: string } {
+  if (status.tier === "trial") {
+    const until = status.proUntil ? formatCalendarDay(status.proUntil) : "";
+    if (!status.pro) {
+      return {
+        title: until ? `Your Pro trial ended on ${until}` : "Your Pro trial has ended",
+        detail:
+          "Everything you made stays. Speaker labels, document translation and word alternatives are Pro. To keep them, get Pro or Lifetime: your invite email has a 20% code.",
+      };
+    }
+    const left = status.proUntil ? daysLeft(status.proUntil) : null;
+    return {
+      title: `Pro trial until ${until}`,
+      detail: `${left === 1 ? "Last day" : `${left} days left`}. After that Murmela goes back to Free, and everything you made stays. To keep Pro, enter a Pro or Lifetime key below; your invite email has a 20% code.`,
+    };
+  }
   if (status.tier !== "pro" || !status.updatesUntil) {
     return {
       title: "Updates for life",
@@ -139,7 +161,8 @@ export function LicenseCard() {
     return (
       <article className="glass-subtle settings-card settings-card-wide" aria-label="License">
         <h3>
-          {status.tier === "lifetime" ? "Murmela Lifetime" : "Murmela Pro"} <ProTag />
+          {status.tier === "lifetime" ? "Murmela Lifetime" : status.tier === "trial" ? "Murmela Pro trial" : "Murmela Pro"}{" "}
+          <ProTag />
         </h3>
         {linkProgress}
         <div className="setting-row">
@@ -149,8 +172,8 @@ export function LicenseCard() {
             </p>
             <p className="muted">
               Key {status.keyHint}
-              {status.activatedAt ? ` · activated ${formatDate(status.activatedAt)}` : ""}. Thank you for supporting
-              Murmela.
+              {status.activatedAt ? ` · activated ${formatDate(status.activatedAt)}` : ""}.{" "}
+              {status.tier === "trial" ? "Enjoy Pro." : "Thank you for supporting Murmela."}
             </p>
           </div>
         </div>
@@ -163,16 +186,24 @@ export function LicenseCard() {
         {status.tier === "pro"
           ? keyForm(
               "New license key",
-              "A new Pro key adds a year of updates; a Lifetime key unlocks them for good. It replaces this key, no need to deactivate first.",
+              "A new Pro key adds a year of updates; a Lifetime key unlocks them for good. It replaces this key, no need to deactivate first. A reward key from an invite adds its time to this key.",
               "Renew or upgrade",
+            )
+          : null}
+        {status.tier === "trial"
+          ? keyForm(
+              "License key",
+              "A Pro or Lifetime key replaces the trial. A reward key from an invite adds its time.",
+              "Get Murmela Pro",
             )
           : null}
         <div className="setting-row">
           <div className="setting-copy">
-            <p className="setting-title">Move to another Mac</p>
+            <p className="setting-title">{status.tier === "trial" ? "End the trial" : "Move to another Mac"}</p>
             <p className="muted">
-              Your key works on 3 Macs. Deactivating frees this Mac's slot, and this Mac goes back to the free
-              version. This needs the internet.
+              {status.tier === "trial"
+                ? "This Mac goes back to the free version now. A trial can't be started again on this Mac. This needs the internet."
+                : "Your key works on 3 Macs. Deactivating frees this Mac's slot, and this Mac goes back to the free version. This needs the internet."}
             </p>
             {error && confirming ? (
               <p className="warning-text" role="alert">
@@ -203,7 +234,7 @@ export function LicenseCard() {
               </>
             ) : (
               <button type="button" className="button button-secondary" onClick={() => setConfirming(true)}>
-                Deactivate this Mac
+                {status.tier === "trial" ? "End trial" : "Deactivate this Mac"}
               </button>
             )}
           </div>

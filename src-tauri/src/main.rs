@@ -10,6 +10,7 @@ use murmela_lib::{
     diarization,
     diarization_worker,
     dictation,
+    feedback,
     file_jobs,
     insertion,
     key_gesture,
@@ -21,6 +22,7 @@ use murmela_lib::{
     model_metadata,
     network_activity,
     permissions,
+    referral,
     quick_translate,
     review,
     review_jobs,
@@ -318,6 +320,7 @@ fn update_settings(
         return Err(error);
     }
     quick_translate::configure(&settings);
+    quick_translate::sync_panel(&app, &settings);
     if translation_change == Some(false) || translation_model_change {
         state.translation.release_translation_model();
     }
@@ -1563,6 +1566,56 @@ async fn export_network_activity(
 }
 
 #[tauri::command]
+fn get_feedback_status(state: tauri::State<'_, AppState>) -> Result<feedback::FeedbackStatus, String> {
+    feedback::status(&state.db_path).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn send_feedback(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    draft: feedback::FeedbackDraft,
+) -> Result<feedback::FeedbackStatus, String> {
+    let db_path = state.db_path.clone();
+    let version = app.package_info().version.to_string();
+    tauri::async_runtime::spawn_blocking(move || feedback::send(&db_path, &draft, &version))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn get_referral_link(state: tauri::State<'_, AppState>) -> Result<Option<referral::ReferralLink>, String> {
+    referral::saved(&state.db_path).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn request_referral_link(
+    state: tauri::State<'_, AppState>,
+    email: String,
+    first_name: Option<String>,
+) -> Result<referral::ReferralLink, String> {
+    let db_path = state.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || referral::request(&db_path, &email, first_name.as_deref()))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn dismiss_feedback_prompt(state: tauri::State<'_, AppState>) -> Result<feedback::FeedbackStatus, String> {
+    feedback::dismiss_prompt(&state.db_path).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn set_insider_updates(
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<feedback::FeedbackStatus, String> {
+    feedback::set_insider_updates(&state.db_path, enabled).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn clear_network_activity(state: tauri::State<'_, AppState>) -> Result<(), String> {
     network_activity::clear(&state.db_path).map_err(|error| error.to_string())
 }
@@ -1881,6 +1934,12 @@ fn main() {
             reset_dictation_stats,
             get_network_activity,
             clear_network_activity,
+            get_feedback_status,
+            send_feedback,
+            dismiss_feedback_prompt,
+            get_referral_link,
+            request_referral_link,
+            set_insider_updates,
             export_network_activity,
             get_call_capture_support,
             get_call_status,

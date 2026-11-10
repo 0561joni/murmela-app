@@ -144,4 +144,22 @@ describe("LicenseCard", () => {
     );
     expect((screen.getByRole("button", { name: "Activate" }) as HTMLButtonElement).disabled).toBe(false);
   });
+
+  it("shows a running trial with its days left, and a key form to keep Pro", async () => {
+    const until = new Date(Date.now() + 9 * 86_400_000);
+    const day = `${until.getFullYear()}-${String(until.getMonth() + 1).padStart(2, "0")}-${String(until.getDate()).padStart(2, "0")}`;
+    apiMocks.getLicenseStatus.mockResolvedValue({ ...pro, tier: "trial", updatesUntil: null, proUntil: day });
+    render(<LicenseCard />);
+    expect(await screen.findByRole("heading", { name: /Murmela Pro trial/ })).toBeTruthy();
+    expect(screen.getByText(/^10 days left\./)).toBeTruthy();
+    expect(screen.getByLabelText("License key")).toBeTruthy();
+    expect(screen.getByText("End the trial")).toBeTruthy();
+  });
+
+  it("says plainly when the trial is over", async () => {
+    apiMocks.getLicenseStatus.mockResolvedValue({ ...pro, pro: false, tier: "trial", updatesUntil: null, proUntil: "2026-01-31" });
+    render(<LicenseCard />);
+    expect(await screen.findByText("Your Pro trial ended on January 31, 2026")).toBeTruthy();
+    expect(screen.getByText(/Everything you made stays/)).toBeTruthy();
+  });
 });

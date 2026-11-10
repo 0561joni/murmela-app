@@ -9,9 +9,13 @@
   --mela-ease-in-out: cubic-bezier(0.45, 0, 0.25, 1);
   --mela-move: 520ms;
   --mela-glass-top: rgb(236 238 250 / 80%);
+  --mela-glass-mid: rgb(217 221 243 / 72%);
   --mela-glass-bottom: rgb(198 204 236 / 64%);
   --mela-glass-paw: rgb(255 255 255 / 86%);
   --mela-glass-shade: rgb(64 64 140 / 14%);
+  --mela-rim-tint: #8b5cff;
+  --mela-caustic-strength: 0.42;
+  --mela-caustic-mid: 0.22;
   position: absolute;
   pointer-events: none;
   user-select: none;
@@ -39,10 +43,33 @@
 /* The pill is always dark glass, so she uses the dark material there in every theme. */
 [data-theme="dark"] .mela, .mela-pill {
   --mela-glass-top: rgb(255 255 255 / 30%);
+  --mela-glass-mid: rgb(225 228 248 / 22%);
   --mela-glass-bottom: rgb(196 202 240 / 14%);
   --mela-glass-paw: rgb(255 255 255 / 44%);
   --mela-glass-shade: rgb(0 0 20 / 18%);
 }
+/* Aurora, for Murmela Insiders: the logo's cyan → blue → magenta held in the glass, and one small sparkle.
+   Same shape, parts and motion as Crystal; only the material changes. */
+.mela.mela-look-aurora {
+  --mela-glass-top: rgb(64 224 236 / 86%);
+  --mela-glass-mid: rgb(72 120 255 / 80%);
+  --mela-glass-bottom: rgb(214 86 236 / 82%);
+  --mela-glass-paw: rgb(220 246 255 / 92%);
+  --mela-glass-shade: rgb(40 20 120 / 22%);
+  --mela-rim-tint: #e25cff;
+  --mela-caustic-strength: 0.55;
+  --mela-caustic-mid: 0.3;
+}
+[data-theme="dark"] .mela.mela-look-aurora, .mela-pill.mela-look-aurora {
+  --mela-glass-top: rgb(64 224 236 / 62%);
+  --mela-glass-mid: rgb(72 120 255 / 52%);
+  --mela-glass-bottom: rgb(214 86 236 / 56%);
+  --mela-glass-paw: rgb(220 246 255 / 70%);
+}
+.mela-aurora-sparkle { display: none; fill: #a77bff; }
+[data-theme="dark"] .mela-aurora-sparkle, .mela-pill .mela-aurora-sparkle { fill: #ffffff; }
+.mela-look-aurora .mela-aurora-sparkle { display: inline; }
+.mela-look-aurora .mela-crystal-inner-ear { fill: rgb(255 255 255 / 30%); }
 .mela-crystal-art { filter: drop-shadow(0 2px 5px rgb(10 10 30 / 16%)); }
 .mela-crystal-edge { fill: none; stroke: rgb(40 40 90 / 30%); stroke-width: 1.8; }
 .mela-crystal-inner-ear { fill: rgb(139 92 255 / 24%); }
@@ -144,5 +171,7 @@
 .main-content.has-mela .content-frame { padding-bottom: calc(var(--space-7) + 96px); }
 /* The dev gallery reel shows her large; .mela-window keeps its fixed corner elsewhere */
 .mela-reel .mela-window { position: absolute; inset: auto 0 0; width: 100%; }
+/* Settings → Mela's look: small still previews inside the choice buttons */
+.mela-look-preview .mela-window { position: relative; inset: auto; width: 44px; z-index: auto; }
 
 html[data-motion="reduced"] .mela *, html[data-motion="reduced"] .mela { animation: none !important; transition-duration: 0ms !important; }

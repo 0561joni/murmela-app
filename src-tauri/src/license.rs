@@ -5,6 +5,13 @@
 //!   Free until the key is renewed (a new Pro key) or replaced by a Lifetime key.
 //! - **Lifetime** unlocks the Pro features in every release. Keys bought before Pro
 //!   existed are Lifetime keys.
+//! - **Trial** unlocks Pro until a day by the Mac's clock: the 3 months a friend's invite
+//!   gives (website/marketing/referral-plan.md), or a month of reward on Free. Unlike Pro it
+//!   is not tied to releases, so it can't be kept by never updating.
+//!
+//! Reward keys from the referral program aren't a tier of their own: they add a year or a
+//! month to whatever this Mac has (more updates on Pro, Pro on Free, a longer trial), and
+//! each one counts once per Mac. Lifetime doesn't need them; they're meant to be given away.
 //!
 //! A key is activated once against the Lemon Squeezy License API, which needs no API
 //! secret. After that the activation lives only in the local database and is never
@@ -38,6 +45,23 @@ const PRO_PRODUCT_IDS: &[u64] = &[1445554];
 const PRO_VARIANT_IDS: &[u64] = &[2256677];
 /// How long a Pro key unlocks new releases, counted from its purchase.
 const PRO_UPDATE_MONTHS: u32 = 12;
+/// "Murmela Pro trial" ($0, license length 3 months), from a friend's invite link.
+// TODO(referrals): fill in the Lemon Squeezy IDs before the program opens; until then such keys are refused.
+#[cfg(not(test))]
+const TRIAL_PRODUCT_IDS: &[u64] = &[1505918];
+#[cfg(test)]
+const TRIAL_PRODUCT_IDS: &[u64] = &[900];
+/// How long a trial lasts when its key carries no expiry date.
+const TRIAL_MONTHS: u32 = 3;
+/// "Murmela Pro reward" variants: a year, or a month, added to this Mac's Pro.
+#[cfg(not(test))]
+const REWARD_YEAR_VARIANT_IDS: &[u64] = &[2344967];
+#[cfg(not(test))]
+const REWARD_MONTH_VARIANT_IDS: &[u64] = &[2344971];
+#[cfg(test)]
+const REWARD_YEAR_VARIANT_IDS: &[u64] = &[9012];
+#[cfg(test)]
+const REWARD_MONTH_VARIANT_IDS: &[u64] = &[9011];
 /// The day this build was released, YYYY-MM-DD (set by build.rs).
 const RELEASE_DATE: &str = env!("MURMELA_RELEASE_DATE");
 
@@ -53,6 +77,32 @@ pub enum Tier {
     Pro,
     /// Updates for good.
     Lifetime,
+    /// Pro until a day by the Mac's clock (`pro_until`).
+    Trial,
+}
+
+/// What a key does once it's activated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyKind {
+    Paid(Tier),
+    Trial,
+    /// Adds this many months.
+    Reward(u32),
+}
+
+impl KeyKind {
+    fn for_product(product_id: Option<u64>, variant_id: Option<u64>) -> Option<Self> {
+        let variant = |ids: &[u64]| variant_id.is_some_and(|id| ids.contains(&id));
+        if variant(REWARD_YEAR_VARIANT_IDS) {
+            Some(KeyKind::Reward(12))
+        } else if variant(REWARD_MONTH_VARIANT_IDS) {
+            Some(KeyKind::Reward(1))
+        } else if product_id.is_some_and(|id| TRIAL_PRODUCT_IDS.contains(&id)) {
+            Some(KeyKind::Trial)
+        } else {
+            Tier::for_product(product_id, variant_id).map(KeyKind::Paid)
+        }
+    }
 }
 
 impl Tier {
@@ -60,6 +110,7 @@ impl Tier {
         match self {
             Tier::Pro => "pro",
             Tier::Lifetime => "lifetime",
+            Tier::Trial => "trial",
         }
     }
 
@@ -67,6 +118,7 @@ impl Tier {
     fn from_column(value: Option<&str>) -> Self {
         match value {
             Some("pro") => Tier::Pro,
+            Some("trial") => Tier::Trial,
             _ => Tier::Lifetime,
         }
     }
@@ -92,8 +144,10 @@ pub struct LicenseStatus {
     /// The key on this Mac, if any. A Pro key can be here while `pro` is false: this
     /// version was released after the key's update year ended.
     pub tier: Option<Tier>,
-    /// Last day whose releases a Pro key unlocks (YYYY-MM-DD). None for Lifetime.
+    /// Last day whose releases a Pro key unlocks (YYYY-MM-DD). None for Lifetime and Trial.
     pub updates_until: Option<String>,
+    /// Last day of a trial (YYYY-MM-DD), by the Mac's clock. None unless the tier is Trial.
+    pub pro_until: Option<String>,
     /// The day this version of Murmela was released (YYYY-MM-DD).
     pub release_date: String,
     /// Last characters of the key, enough to recognise it in a receipt.
@@ -108,6 +162,7 @@ impl LicenseStatus {
             pro: false,
             tier: None,
             updates_until: None,
+            pro_until: None,
             release_date: release.to_string(),
             key_hint: None,
             licensed_to: None,
@@ -131,24 +186,30 @@ struct Activation {
     activated_at: String,
     tier: Tier,
     updates_until: Option<NaiveDate>,
+    pro_until: Option<NaiveDate>,
 }
 
 impl Activation {
-    /// True when the key unlocks Pro in a release from this day.
-    fn covers(&self, release: NaiveDate) -> bool {
+    /// True when the key unlocks Pro in a release from `release`, on the day `today`.
+    fn covers(&self, release: NaiveDate, today: NaiveDate) -> bool {
         match (self.tier, self.updates_until) {
             (Tier::Lifetime, _) | (Tier::Pro, None) => true,
             (Tier::Pro, Some(until)) => release <= until,
+            (Tier::Trial, _) => self.pro_until.is_some_and(|until| today <= until),
         }
     }
 
-    fn status(&self, release: NaiveDate) -> LicenseStatus {
+    fn status(&self, release: NaiveDate, today: NaiveDate) -> LicenseStatus {
         LicenseStatus {
-            pro: self.covers(release),
+            pro: self.covers(release, today),
             tier: Some(self.tier),
             updates_until: match self.tier {
                 Tier::Pro => self.updates_until.map(|until| until.to_string()),
-                Tier::Lifetime => None,
+                Tier::Lifetime | Tier::Trial => None,
+            },
+            pro_until: match self.tier {
+                Tier::Trial => self.pro_until.map(|until| until.to_string()),
+                Tier::Pro | Tier::Lifetime => None,
             },
             release_date: release.to_string(),
             key_hint: Some(key_hint(&self.license_key)),
@@ -176,7 +237,12 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         );",
     )?;
     // Added with the Pro tier. Older rows keep NULL here and stay Lifetime.
-    for (column, kind) in [("variant_id", "INTEGER"), ("tier", "TEXT"), ("updates_until", "TEXT")] {
+    for (column, kind) in [
+        ("variant_id", "INTEGER"),
+        ("tier", "TEXT"),
+        ("updates_until", "TEXT"),
+        ("pro_until", "TEXT"),
+    ] {
         let exists: bool = connection.query_row(
             "SELECT COUNT(*) > 0 FROM pragma_table_info('license_activation') WHERE name = ?1",
             [column],
@@ -188,6 +254,15 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
             ))?;
         }
     }
+    // Trial and reward keys this Mac has used, so each counts once (kept after deactivation).
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS license_keys_used (
+            license_key TEXT PRIMARY KEY COLLATE NOCASE,
+            kind TEXT NOT NULL,
+            months INTEGER NOT NULL DEFAULT 0,
+            used_at TEXT NOT NULL
+        );",
+    )?;
     Ok(())
 }
 
@@ -200,12 +275,17 @@ fn open(db_path: &Path) -> Result<Connection> {
 fn load(db_path: &Path) -> Result<Option<Activation>> {
     Ok(open(db_path)?
         .query_row(
-            "SELECT license_key, instance_id, customer_name, customer_email, activated_at, tier, updates_until
+            "SELECT license_key, instance_id, customer_name, customer_email, activated_at, tier, updates_until,
+                    pro_until
              FROM license_activation WHERE id = 1",
             [],
             |row| {
                 let tier: Option<String> = row.get(5)?;
                 let updates_until: Option<String> = row.get(6)?;
+                let pro_until: Option<String> = row.get(7)?;
+                let parse = |day: Option<String>| {
+                    day.and_then(|day| NaiveDate::parse_from_str(&day, "%Y-%m-%d").ok())
+                };
                 Ok(Activation {
                     license_key: row.get(0)?,
                     instance_id: row.get(1)?,
@@ -213,8 +293,8 @@ fn load(db_path: &Path) -> Result<Option<Activation>> {
                     customer_email: row.get(3)?,
                     activated_at: row.get(4)?,
                     tier: Tier::from_column(tier.as_deref()),
-                    updates_until: updates_until
-                        .and_then(|day| NaiveDate::parse_from_str(&day, "%Y-%m-%d").ok()),
+                    updates_until: parse(updates_until),
+                    pro_until: parse(pro_until),
                 })
             },
         )
@@ -225,9 +305,18 @@ pub fn status(db_path: &Path) -> Result<LicenseStatus> {
     status_for(db_path, release_date())
 }
 
+/// Today by the Mac's clock, for trials.
+fn today() -> NaiveDate {
+    chrono::Local::now().date_naive()
+}
+
 fn status_for(db_path: &Path, release: NaiveDate) -> Result<LicenseStatus> {
+    status_at(db_path, release, today())
+}
+
+fn status_at(db_path: &Path, release: NaiveDate, today: NaiveDate) -> Result<LicenseStatus> {
     Ok(load(db_path)?
-        .map(|activation| activation.status(release))
+        .map(|activation| activation.status(release, today))
         .unwrap_or_else(|| LicenseStatus::free(release)))
 }
 
@@ -237,7 +326,11 @@ pub fn is_pro(db_path: &Path) -> bool {
 }
 
 fn is_pro_for(db_path: &Path, release: NaiveDate) -> bool {
-    matches!(load(db_path), Ok(Some(activation)) if activation.covers(release))
+    is_pro_at(db_path, release, today())
+}
+
+fn is_pro_at(db_path: &Path, release: NaiveDate, today: NaiveDate) -> bool {
+    matches!(load(db_path), Ok(Some(activation)) if activation.covers(release, today))
 }
 
 /// Fails with a `PRO_REQUIRED:` error unless Pro is active. `feature` reads mid-sentence, e.g. "speaker labels".
@@ -246,8 +339,16 @@ pub fn require_pro(db_path: &Path, feature: &str) -> Result<()> {
 }
 
 fn require_pro_for(db_path: &Path, release: NaiveDate, feature: &str) -> Result<()> {
+    require_pro_at(db_path, release, today(), feature)
+}
+
+fn require_pro_at(db_path: &Path, release: NaiveDate, today: NaiveDate, feature: &str) -> Result<()> {
     match load(db_path) {
-        Ok(Some(activation)) if activation.covers(release) => Ok(()),
+        Ok(Some(activation)) if activation.covers(release, today) => Ok(()),
+        Ok(Some(Activation { tier: Tier::Trial, pro_until, .. })) => bail!(
+            "{PRO_REQUIRED}: Your Pro trial ended{}, so {feature} is locked again. Everything you made stays. Get Pro or Lifetime in Settings → License.",
+            pro_until.map(|until| format!(" on {until}")).unwrap_or_default()
+        ),
         Ok(Some(Activation { updates_until: Some(until), .. })) => bail!(
             "{PRO_REQUIRED}: Your Pro updates ended on {until}, and this version of Murmela is newer, so {feature} is locked here. Renew Pro or get Lifetime in Settings → License."
         ),
@@ -269,6 +370,16 @@ fn update_ends_pro_for(db_path: &Path, release: NaiveDate, published: Option<Nai
 }
 
 /// The last day of a Pro key's update year: one year after its purchase.
+fn add_months(day: NaiveDate, months: u32) -> NaiveDate {
+    day.checked_add_months(Months::new(months)).unwrap_or(NaiveDate::MAX)
+}
+
+fn parse_day(rfc3339: Option<&str>) -> Option<NaiveDate> {
+    rfc3339
+        .and_then(|day| DateTime::parse_from_rfc3339(day).ok())
+        .map(|day| day.with_timezone(&Utc).date_naive())
+}
+
 fn pro_updates_until(purchased: Option<&str>, today: NaiveDate) -> NaiveDate {
     let purchased = purchased
         .and_then(|day| DateTime::parse_from_rfc3339(day).ok())
@@ -339,11 +450,14 @@ fn activate_for(
     let previous = load(db_path)?;
     if let Some(existing) = &previous {
         if existing.license_key.eq_ignore_ascii_case(license_key) {
-            return Ok(existing.status(release));
+            return Ok(existing.status(release, now.date_naive()));
         }
         if existing.tier == Tier::Lifetime {
-            bail!("This Mac already has Murmela Lifetime. Deactivate it first to use a different key.");
+            bail!("This Mac already has Murmela Lifetime, which includes everything. To use a different key, deactivate it first. A trial or reward key can go to a friend instead.");
         }
+    }
+    if key_used(db_path, license_key)? {
+        bail!("This key has already been added on this Mac.");
     }
 
     let instance_name = format!("Mac {}", &Uuid::new_v4().simple().to_string()[..6]);
@@ -367,57 +481,167 @@ fn activate_for(
         .map(|instance| instance.id.clone())
         .ok_or_else(|| anyhow!("The license server didn't return an activation. Please try again."))?;
     let meta = response.meta.unwrap_or_default();
-    let tier = (meta.store_id == Some(STORE_ID))
-        .then(|| Tier::for_product(meta.product_id, meta.variant_id))
+    let kind = (meta.store_id == Some(STORE_ID))
+        .then(|| KeyKind::for_product(meta.product_id, meta.variant_id))
         .flatten();
-    let Some(tier) = tier else {
-        // Free the slot we just used on someone else's product before refusing it.
+    // Frees the slot this activation just took, before refusing the key.
+    let free_new_slot = || {
         let _ = api.post(
             "deactivate",
             &[("license_key", license_key), ("instance_id", &instance_id)],
         );
+    };
+    let Some(kind) = kind else {
+        free_new_slot();
         bail!("This license key isn't for Murmela Pro. Use the key from your Murmela receipt.");
     };
-    let updates_until = match tier {
-        Tier::Lifetime => None,
-        Tier::Pro => {
-            let purchased = response.license_key.as_ref().and_then(|key| key.created_at.as_deref());
-            let until = pro_updates_until(purchased, now.date_naive());
-            // A renewal bought early never shortens the year already paid for.
-            let paid = previous.as_ref().and_then(|old| old.updates_until);
-            Some(paid.map_or(until, |paid| paid.max(until)))
-        }
-    };
-
-    let activation = Activation {
+    let today = now.date_naive();
+    let new_row = |tier: Tier, updates_until: Option<NaiveDate>, pro_until: Option<NaiveDate>| Activation {
         license_key: license_key.to_string(),
-        instance_id,
-        customer_name: meta.customer_name,
-        customer_email: meta.customer_email,
+        instance_id: instance_id.clone(),
+        customer_name: meta.customer_name.clone(),
+        customer_email: meta.customer_email.clone(),
         activated_at: now.to_rfc3339(),
         tier,
         updates_until,
+        pro_until,
     };
+    let ids = (meta.product_id, meta.variant_id);
+
+    match kind {
+        KeyKind::Paid(tier) => {
+            let updates_until = match tier {
+                Tier::Lifetime | Tier::Trial => None,
+                Tier::Pro => {
+                    let purchased = response.license_key.as_ref().and_then(|key| key.created_at.as_deref());
+                    let until = pro_updates_until(purchased, today);
+                    // A renewal bought early never shortens the year already paid for (or added by rewards),
+                    // and buying Pro during a trial never ends Pro before the trial would have.
+                    let kept = previous
+                        .as_ref()
+                        .and_then(|old| old.updates_until.or(old.pro_until.filter(|_| old.tier == Tier::Trial)));
+                    Some(kept.map_or(until, |kept| kept.max(until)))
+                }
+            };
+            let activation = new_row(tier, updates_until, None);
+            // Safety net, for links that activate without asking: a key never turns Pro off where it's on now.
+            if previous.as_ref().is_some_and(|old| old.covers(release, today)) && !activation.covers(release, today) {
+                free_new_slot();
+                bail!("This key would turn Pro off on this Mac, so it wasn't added. Your current key stays active.");
+            }
+            save(db_path, &activation, &instance_name, ids)?;
+            free_previous(api, previous.as_ref());
+            Ok(activation.status(release, today))
+        }
+
+        KeyKind::Trial => {
+            if previous.as_ref().is_some_and(|old| old.tier != Tier::Trial) {
+                free_new_slot();
+                bail!("This Mac already has Murmela Pro, so it doesn't need a trial. Pass the invite on to someone who'd like Murmela.");
+            }
+            if trial_used_before(db_path)? {
+                free_new_slot();
+                bail!("This Mac has already had a Pro trial. Get Pro or Lifetime to keep the Pro features.");
+            }
+            let expires = parse_day(response.license_key.as_ref().and_then(|key| key.expires_at.as_deref()));
+            let until = expires.unwrap_or_else(|| add_months(today, TRIAL_MONTHS));
+            mark_used(db_path, license_key, "trial", 0, now)?;
+            match previous {
+                // A month of reward already running: the trial only extends it.
+                Some(old) => {
+                    let until = old.pro_until.map_or(until, |old_until| old_until.max(until));
+                    set_until(db_path, "pro_until", until)?;
+                    Ok(Activation { pro_until: Some(until), ..old }.status(release, today))
+                }
+                None => {
+                    let activation = new_row(Tier::Trial, None, Some(until));
+                    save(db_path, &activation, &instance_name, ids)?;
+                    Ok(activation.status(release, today))
+                }
+            }
+        }
+
+        KeyKind::Reward(months) => {
+            let from = |current: Option<NaiveDate>| add_months(current.map_or(today, |day| day.max(today)), months);
+            let status = match previous {
+                Some(old) if old.tier == Tier::Lifetime => {
+                    free_new_slot();
+                    bail!("This Mac has Murmela Lifetime, which already includes everything. Give this key to a friend: it works on any Mac.");
+                }
+                // Pro (also one whose update year has ended): more updates on the same key.
+                Some(old) if old.tier == Tier::Pro => {
+                    let until = from(old.updates_until);
+                    set_until(db_path, "updates_until", until)?;
+                    Activation { updates_until: Some(until), ..old }.status(release, today)
+                }
+                // A trial plus a month: a longer trial.
+                Some(old) if months < PRO_UPDATE_MONTHS => {
+                    let until = from(old.pro_until);
+                    set_until(db_path, "pro_until", until)?;
+                    Activation { pro_until: Some(until), ..old }.status(release, today)
+                }
+                // A trial plus a year: Pro, with what was left of the trial on top.
+                Some(old) => {
+                    let activation = new_row(Tier::Pro, Some(from(old.pro_until)), None);
+                    save(db_path, &activation, &instance_name, ids)?;
+                    free_previous(api, Some(&old));
+                    activation.status(release, today)
+                }
+                None if months < PRO_UPDATE_MONTHS => {
+                    let activation = new_row(Tier::Trial, None, Some(from(None)));
+                    save(db_path, &activation, &instance_name, ids)?;
+                    activation.status(release, today)
+                }
+                None => {
+                    let activation = new_row(Tier::Pro, Some(from(None)), None);
+                    save(db_path, &activation, &instance_name, ids)?;
+                    activation.status(release, today)
+                }
+            };
+            // The reward key keeps its slot: that's what makes it count once.
+            mark_used(db_path, license_key, "reward", months, now)?;
+            Ok(status)
+        }
+    }
+}
+
+/// Stores `activation` as this Mac's key, replacing any other.
+fn save(db_path: &Path, activation: &Activation, instance_name: &str, ids: (Option<u64>, Option<u64>)) -> Result<()> {
     open(db_path)?.execute(
         "INSERT OR REPLACE INTO license_activation
             (id, license_key, instance_id, instance_name, customer_name, customer_email, product_id,
-             activated_at, variant_id, tier, updates_until)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             activated_at, variant_id, tier, updates_until, pro_until)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             activation.license_key,
             activation.instance_id,
             instance_name,
             activation.customer_name,
             activation.customer_email,
-            meta.product_id.map(|id| id as i64),
+            ids.0.map(|id| id as i64),
             activation.activated_at,
-            meta.variant_id.map(|id| id as i64),
-            tier.as_str(),
-            updates_until.map(|until| until.to_string()),
+            ids.1.map(|id| id as i64),
+            activation.tier.as_str(),
+            activation.updates_until.map(|until| until.to_string()),
+            activation.pro_until.map(|until| until.to_string()),
         ],
     )?;
+    Ok(())
+}
+
+/// Moves one end date of the key already on this Mac. `column` is `updates_until` or `pro_until`.
+fn set_until(db_path: &Path, column: &str, until: NaiveDate) -> Result<()> {
+    debug_assert!(matches!(column, "updates_until" | "pro_until"));
+    open(db_path)?.execute(
+        &format!("UPDATE license_activation SET {column} = ?1 WHERE id = 1"),
+        params![until.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Best effort: frees the slot of a key that was just replaced. It stays taken if this fails.
+fn free_previous(api: &dyn LicenseApi, previous: Option<&Activation>) {
     if let Some(old) = previous {
-        // Best effort: the replaced key's slot stays taken if this fails.
         let _ = api.post(
             "deactivate",
             &[
@@ -426,7 +650,32 @@ fn activate_for(
             ],
         );
     }
-    Ok(activation.status(release))
+}
+
+fn key_used(db_path: &Path, license_key: &str) -> Result<bool> {
+    Ok(open(db_path)?
+        .query_row(
+            "SELECT 1 FROM license_keys_used WHERE license_key = ?1",
+            [license_key],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+fn trial_used_before(db_path: &Path) -> Result<bool> {
+    Ok(open(db_path)?
+        .query_row("SELECT 1 FROM license_keys_used WHERE kind = 'trial' LIMIT 1", [], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+fn mark_used(db_path: &Path, license_key: &str, kind: &str, months: u32, now: DateTime<Utc>) -> Result<()> {
+    open(db_path)?.execute(
+        "INSERT OR IGNORE INTO license_keys_used (license_key, kind, months, used_at) VALUES (?1, ?2, ?3, ?4)",
+        params![license_key, kind, months, now.to_rfc3339()],
+    )?;
+    Ok(())
 }
 
 fn deactivate_with(api: &dyn LicenseApi, db_path: &Path) -> Result<LicenseStatus> {
@@ -507,6 +756,8 @@ struct ApiLicenseKey {
     status: Option<String>,
     /// When the key was bought, e.g. "2026-10-16T12:00:00.000000Z".
     created_at: Option<String>,
+    /// When a time-limited key (the trial) stops working, if it does.
+    expires_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -897,6 +1148,193 @@ mod tests {
         pending.offer(key.to_string());
         assert_eq!(pending.take().as_deref(), Some(key));
         assert_eq!(pending.take(), None);
+    }
+
+    /// A trial key (product 900) or reward key (variant 9012 = a year, 9011 = a month).
+    fn activated_kind(product_id: u64, variant_id: u64, expires_at: Option<&str>, instance: &str) -> Result<(u16, String)> {
+        Ok((
+            200,
+            serde_json::json!({
+                "activated": true, "error": null,
+                "license_key": { "status": "active", "created_at": "2026-11-06T10:00:00Z", "expires_at": expires_at },
+                "instance": { "id": instance },
+                "meta": { "store_id": STORE_ID, "product_id": product_id, "variant_id": variant_id,
+                          "customer_name": "Ana", "customer_email": "ana@example.com" }
+            })
+            .to_string(),
+        ))
+    }
+    fn trial_key(instance: &str) -> Result<(u16, String)> {
+        activated_kind(900, 9000, Some("2027-02-06T10:00:00Z"), instance)
+    }
+    fn reward(months: u32, instance: &str) -> Result<(u16, String)> {
+        activated_kind(901, if months == 12 { 9012 } else { 9011 }, None, instance)
+    }
+    const NOW: &str = "2026-11-06T12:00:00Z";
+
+    #[test]
+    fn a_trial_unlocks_pro_by_the_clock_not_by_release() {
+        let db = temp_db();
+        let api = FakeApi::new(vec![trial_key("t-1")]);
+        let status = activate_for(&api, &db, "trial-key-01", day("2026-11-01"), at(NOW)).unwrap();
+        assert!(status.pro);
+        assert_eq!(status.tier, Some(Tier::Trial));
+        assert_eq!(status.pro_until.as_deref(), Some("2027-02-06"));
+        assert_eq!(status.updates_until, None);
+        // Same release, later day: over. Never updating doesn't keep it.
+        assert!(is_pro_at(&db, day("2026-11-01"), day("2027-02-06")));
+        assert!(!is_pro_at(&db, day("2026-11-01"), day("2027-02-07")));
+        let error = require_pro_at(&db, day("2026-11-01"), day("2027-03-01"), "speaker labels").unwrap_err().to_string();
+        assert!(error.starts_with("PRO_REQUIRED: Your Pro trial ended on 2027-02-06"), "{error}");
+        // A trial never holds back updates.
+        assert_eq!(update_ends_pro_for(&db, day("2026-11-01"), Some(day("2099-01-01"))), None);
+    }
+
+    #[test]
+    fn one_trial_per_mac_and_none_over_pro() {
+        let db = temp_db();
+        activate_for(&FakeApi::new(vec![trial_key("t-1")]), &db, "trial-key-01", day("2026-11-01"), at(NOW)).unwrap();
+        let api = FakeApi::new(vec![trial_key("t-2"), deactivated()]);
+        let error = activate_for(&api, &db, "trial-key-02", day("2026-11-01"), at(NOW)).unwrap_err().to_string();
+        assert!(error.contains("already had a Pro trial"), "{error}");
+        assert!(api.calls.borrow()[1].1.contains("instance_id=t-2"), "the refused key's slot is freed");
+        // Still refused after deactivating the first one.
+        deactivate_with(&FakeApi::new(vec![deactivated()]), &db).unwrap();
+        let api = FakeApi::new(vec![trial_key("t-3"), deactivated()]);
+        assert!(activate_for(&api, &db, "trial-key-03", day("2026-11-01"), at(NOW)).is_err());
+
+        let pro = temp_db();
+        activate_for(&FakeApi::new(vec![activated_pro(Some(NOW), "p-1")]), &pro, "pro-key-0001", day("2026-11-01"), at(NOW)).unwrap();
+        let api = FakeApi::new(vec![trial_key("t-4"), deactivated()]);
+        let error = activate_for(&api, &pro, "trial-key-04", day("2026-11-01"), at(NOW)).unwrap_err().to_string();
+        assert!(error.contains("already has Murmela Pro"), "{error}");
+        assert_eq!(status_at(&pro, day("2026-11-01"), day("2026-11-06")).unwrap().tier, Some(Tier::Pro));
+    }
+
+    #[test]
+    fn buying_pro_during_a_trial_replaces_it() {
+        let db = temp_db();
+        activate_for(&FakeApi::new(vec![trial_key("t-1")]), &db, "trial-key-01", day("2026-11-01"), at(NOW)).unwrap();
+        let api = FakeApi::new(vec![activated_pro(Some("2026-12-01T10:00:00Z"), "p-1"), deactivated()]);
+        let status = activate_for(&api, &db, "pro-key-0001", day("2026-11-01"), at("2026-12-01T10:05:00Z")).unwrap();
+        assert_eq!(status.tier, Some(Tier::Pro));
+        assert_eq!(status.updates_until.as_deref(), Some("2027-12-01"));
+        assert_eq!(status.pro_until, None);
+        assert!(api.calls.borrow()[1].1.contains("instance_id=t-1"));
+    }
+
+    #[test]
+    fn an_expired_pro_key_never_ends_a_running_trial() {
+        let db = temp_db();
+        activate_for(&FakeApi::new(vec![trial_key("t-1")]), &db, "trial-key-01", day("2026-11-01"), at(NOW)).unwrap();
+        // A Pro key bought two years ago: its updates ended long before this version.
+        let api = FakeApi::new(vec![activated_pro(Some("2024-10-01T10:00:00Z"), "p-1"), deactivated()]);
+        let status = activate_for(&api, &db, "old-pro-key-1", day("2026-11-01"), at(NOW)).unwrap();
+        assert!(status.pro, "Pro stays on");
+        assert_eq!(status.updates_until.as_deref(), Some("2027-02-06"), "at least until the trial would have ended");
+    }
+
+    #[test]
+    fn no_key_ever_turns_pro_off_where_it_is_on() {
+        // Every kind of key, clicked on every kind of Mac that has Pro on: Pro stays on, or the key is refused.
+        let releases = day("2026-11-01");
+        let setups: Vec<(&str, Box<dyn Fn(&PathBuf)>)> = vec![
+            ("pro", Box::new(|db: &PathBuf| { activate_for(&FakeApi::new(vec![activated_pro(Some(NOW), "p-0")]), db, "pro-key-0000", releases, at(NOW)).unwrap(); })),
+            ("lifetime", Box::new(|db: &PathBuf| { activate_for(&FakeApi::new(vec![activated(STORE_ID, LIFETIME_PRODUCT_IDS[0])]), db, "life-key-000", releases, at(NOW)).unwrap(); })),
+            ("trial", Box::new(|db: &PathBuf| { activate_for(&FakeApi::new(vec![trial_key("t-0")]), db, "trial-key-00", releases, at(NOW)).unwrap(); })),
+            ("reward month", Box::new(|db: &PathBuf| { activate_for(&FakeApi::new(vec![reward(1, "r-0")]), db, "reward-mon-0", releases, at(NOW)).unwrap(); })),
+        ];
+        let keys: Vec<(&str, fn() -> Result<(u16, String)>)> = vec![
+            ("expired pro", || activated_pro(Some("2023-01-01T10:00:00Z"), "n-1")),
+            ("fresh pro", || activated_pro(Some(NOW), "n-2")),
+            ("lifetime", || activated(STORE_ID, LIFETIME_PRODUCT_IDS[0])),
+            ("trial", || trial_key("n-3")),
+            ("reward year", || reward(12, "n-4")),
+            ("reward month", || reward(1, "n-5")),
+            ("foreign", || activated(STORE_ID + 1, 1)),
+        ];
+        for (mac, setup) in &setups {
+            for (name, key) in &keys {
+                let db = temp_db();
+                setup(&db);
+                let before = status_at(&db, releases, day("2026-11-06")).unwrap();
+                assert!(before.pro, "{mac}");
+                let api = FakeApi::new(vec![key(), deactivated(), deactivated()]);
+                let _ = activate_for(&api, &db, &format!("new-key-{name}"), releases, at(NOW));
+                for later in ["2026-11-06", "2026-12-01", "2027-01-15"] {
+                    let now = status_at(&db, releases, day(later)).unwrap();
+                    let had = {
+                        // What the Mac would have had on that day without the new key.
+                        let fresh = temp_db();
+                        setup(&fresh);
+                        status_at(&fresh, releases, day(later)).unwrap().pro
+                    };
+                    assert!(!had || now.pro, "{mac} + {name}: Pro off on {later}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_reward_year_adds_to_pro_from_its_current_end() {
+        let db = temp_db();
+        activate_for(&FakeApi::new(vec![activated_pro(Some("2026-10-16T09:30:00Z"), "p-1")]), &db, "pro-key-0001", day("2026-10-16"), at(NOW)).unwrap();
+        let api = FakeApi::new(vec![reward(12, "r-1")]);
+        let status = activate_for(&api, &db, "reward-year-1", day("2026-11-01"), at(NOW)).unwrap();
+        assert_eq!(status.updates_until.as_deref(), Some("2028-10-16"), "added, not max");
+        assert_eq!(api.calls.borrow().len(), 1, "the reward keeps its slot; the Pro key stays");
+        assert!(status.key_hint.as_deref().unwrap().ends_with("0001"));
+        // A month on top, then the same key again: counted once.
+        let status = activate_for(&FakeApi::new(vec![reward(1, "r-2")]), &db, "reward-month-1", day("2026-11-01"), at(NOW)).unwrap();
+        assert_eq!(status.updates_until.as_deref(), Some("2028-11-16"));
+        let error = activate_for(&FakeApi::new(vec![]), &db, "REWARD-YEAR-1", day("2026-11-01"), at(NOW)).unwrap_err().to_string();
+        assert!(error.contains("already been added"), "{error}");
+        // A renewal bought later still keeps the rewarded time.
+        let api = FakeApi::new(vec![activated_pro(Some("2027-10-01T10:00:00Z"), "p-2"), deactivated()]);
+        let status = activate_for(&api, &db, "pro-key-0002", day("2027-10-01"), at("2027-10-01T10:00:00Z")).unwrap();
+        assert_eq!(status.updates_until.as_deref(), Some("2028-11-16"));
+    }
+
+    #[test]
+    fn a_reward_renews_a_pro_key_whose_year_has_ended() {
+        let db = temp_db();
+        activate_for(&FakeApi::new(vec![activated_pro(Some("2025-01-10T09:30:00Z"), "p-1")]), &db, "pro-key-0001", day("2025-01-10"), at("2025-01-10T10:00:00Z")).unwrap();
+        let status = activate_for(&FakeApi::new(vec![reward(12, "r-1")]), &db, "reward-year-1", day("2026-11-01"), at(NOW)).unwrap();
+        assert_eq!(status.updates_until.as_deref(), Some("2027-11-06"), "counted from today, not from the old end");
+        assert!(status.pro);
+    }
+
+    #[test]
+    fn rewards_on_free_and_on_a_trial() {
+        let free = temp_db();
+        let status = activate_for(&FakeApi::new(vec![reward(12, "r-1")]), &free, "reward-year-1", day("2026-11-01"), at(NOW)).unwrap();
+        assert_eq!((status.tier, status.updates_until.as_deref()), (Some(Tier::Pro), Some("2027-11-06")));
+
+        let month = temp_db();
+        let status = activate_for(&FakeApi::new(vec![reward(1, "r-2")]), &month, "reward-month-1", day("2026-11-01"), at(NOW)).unwrap();
+        assert_eq!((status.tier, status.pro_until.as_deref()), (Some(Tier::Trial), Some("2026-12-06")));
+        // A friend's trial on top of that month: the later end wins, and it's this Mac's one trial.
+        let status = activate_for(&FakeApi::new(vec![trial_key("t-1")]), &month, "trial-key-01", day("2026-11-01"), at(NOW)).unwrap();
+        assert_eq!(status.pro_until.as_deref(), Some("2027-02-06"));
+
+        let trial = temp_db();
+        activate_for(&FakeApi::new(vec![trial_key("t-1")]), &trial, "trial-key-01", day("2026-11-01"), at(NOW)).unwrap();
+        let status = activate_for(&FakeApi::new(vec![reward(1, "r-3")]), &trial, "reward-month-2", day("2026-11-01"), at(NOW)).unwrap();
+        assert_eq!(status.pro_until.as_deref(), Some("2027-03-06"));
+        let api = FakeApi::new(vec![reward(12, "r-4"), deactivated()]);
+        let status = activate_for(&api, &trial, "reward-year-2", day("2026-11-01"), at(NOW)).unwrap();
+        assert_eq!((status.tier, status.updates_until.as_deref()), (Some(Tier::Pro), Some("2028-03-06")));
+        assert!(api.calls.borrow()[1].1.contains("instance_id=t-1"), "the trial's slot is freed");
+    }
+
+    #[test]
+    fn lifetime_needs_no_reward() {
+        let db = temp_db();
+        activate_for(&FakeApi::new(vec![activated(STORE_ID, LIFETIME_PRODUCT_IDS[0])]), &db, "lifetime-key-1", day("2026-11-01"), at(NOW)).unwrap();
+        let api = FakeApi::new(vec![]);
+        let error = activate_for(&api, &db, "reward-year-1", day("2026-11-01"), at(NOW)).unwrap_err().to_string();
+        assert!(error.contains("friend"), "{error}");
+        assert!(api.calls.borrow().is_empty(), "refused without using a slot, so it can still be given away");
     }
 
     #[test]

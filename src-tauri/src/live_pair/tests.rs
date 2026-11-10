@@ -81,6 +81,7 @@ impl Fake {
             parakeet: self.dir.join("parakeet"),
             chunk_ms,
             keep_loaded: true,
+            idle_exit: None,
         }
     }
     fn requests(&self) -> Vec<String> {
@@ -375,12 +376,28 @@ fn setting_changes_reload_and_deselection_stops_the_helper() {
     // Keep-loaded off: the idle helper exits after a minute.
     pair.configure(Some(Config {
         keep_loaded: false,
+        idle_exit: Some(IDLE_EXIT),
         ..fake.config(1120)
     }));
     tick(&pair.inner, false, Instant::now());
     assert!(child_pid(&pair).is_some());
     tick(&pair.inner, false, Instant::now() + IDLE_EXIT + Duration::from_secs(1));
     assert!(child_pid(&pair).is_none());
+    // Keep-loaded on a Mac under 16 GB: loaded at first, released after ten
+    // idle minutes, and not loaded again until the next dictation.
+    pair.configure(Some(Config {
+        idle_exit: Some(LOW_RAM_IDLE_EXIT),
+        ..fake.config(1120)
+    }));
+    lock(&pair.inner.control).last_used = Instant::now();
+    tick(&pair.inner, false, Instant::now());
+    assert!(child_pid(&pair).is_some());
+    let later = Instant::now() + LOW_RAM_IDLE_EXIT + Duration::from_secs(1);
+    tick(&pair.inner, false, later);
+    assert!(child_pid(&pair).is_none());
+    tick(&pair.inner, false, later + Duration::from_secs(5));
+    assert!(child_pid(&pair).is_none());
+    assert_eq!(pair.status().state, LivePairState::Off);
     // Deselecting the live pair stops it.
     pair.configure(Some(fake.config(560)));
     tick(&pair.inner, false, Instant::now());
@@ -466,6 +483,7 @@ fn real_worker_cold_and_warm() {
         parakeet: models.join("parakeet"),
         chunk_ms: 560,
         keep_loaded: true,
+        idle_exit: None,
     };
     let audio = crate::audio_preprocess::decode_audio_file(
         &root.join("target/speech-fixtures/en-01.wav"),
@@ -489,4 +507,14 @@ fn real_worker_cold_and_warm() {
         assert!(pid.is_none() || pid == current);
         pid = current;
     }
+}
+
+#[test]
+fn keep_loaded_depends_on_installed_ram() {
+    const GB: u64 = 1024 * 1024 * 1024;
+    assert_eq!(idle_exit(false, Some(32 * GB)), Some(IDLE_EXIT));
+    assert_eq!(idle_exit(true, Some(8 * GB)), Some(LOW_RAM_IDLE_EXIT));
+    assert_eq!(idle_exit(true, None), Some(LOW_RAM_IDLE_EXIT));
+    assert_eq!(idle_exit(true, Some(16 * GB)), None);
+    assert_eq!(idle_exit(true, Some(18 * GB)), None);
 }

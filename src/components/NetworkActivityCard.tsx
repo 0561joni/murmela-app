@@ -131,7 +131,7 @@ export function NetworkActivityCard() {
       ) : null}
       <div className="setting-row">
         <div className="setting-copy">
-          <p className="muted">No analytics, no crash reporting, no telemetry. Recordings and text never leave this computer.</p>
+          <p className="muted">No analytics, no crash reporting, no telemetry. Recordings and transcripts never leave this computer; only feedback you choose to send does.</p>
           {savedTo ? <p className="muted" role="status">Saved to {savedTo}</p> : null}
         </div>
         <div className="setting-control network-log-actions">

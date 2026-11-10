@@ -1079,6 +1079,7 @@ pub fn delete(db_path: &Path, id: Option<&str>) -> Result<()> {
         Some(id) => connection.execute("DELETE FROM text_translations WHERE id = ?1", [id])?,
         None => connection.execute("DELETE FROM text_translations", [])?,
     };
+    crate::storage::clear_deleted_from_log(&connection);
     Ok(())
 }
 

@@ -246,6 +246,8 @@ pub mod tap {
         sink: Box<dyn Sink>,
         /// Whether the sink was told a hold may follow.
         primed: AtomicBool,
+        /// The hold ticker, woken when the key goes down.
+        hold_ticker: std::sync::OnceLock<std::thread::Thread>,
     }
 
     impl Shared {
@@ -274,6 +276,7 @@ pub mod tap {
                 tap: Mutex::new(0),
                 sink: Box::new(sink),
                 primed: AtomicBool::new(false),
+                hold_ticker: std::sync::OnceLock::new(),
             });
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             let context = Arc::into_raw(shared.clone()) as usize;
@@ -309,20 +312,31 @@ pub mod tap {
             let ticker = shared.clone();
             std::thread::Builder::new()
                 .name("murmela-key-hold".into())
-                .spawn(move || loop {
-                    std::thread::sleep(Duration::from_millis(15));
-                    if !ticker.down.load(Ordering::SeqCst) {
-                        continue;
-                    }
-                    let action = ticker
-                        .machine
-                        .lock()
-                        .ok()
-                        .and_then(|mut machine| machine.waiting_for_hold().then(|| machine.tick(Instant::now())).flatten());
-                    if let Some(action) = action {
-                        // The dictation now owns the opened microphone.
-                        ticker.primed.store(false, Ordering::SeqCst);
-                        ticker.sink.act(action);
+                .spawn(move || {
+                    // Registered before the first look at `down`, so a press
+                    // that comes before this line is seen by that look.
+                    let _ = ticker.hold_ticker.set(std::thread::current());
+                    loop {
+                        // Sleeps until the key goes down: no wake-ups while idle.
+                        // `unpark` before `park` is kept, so a press is never missed.
+                        if !ticker.down.load(Ordering::SeqCst) {
+                            std::thread::park();
+                            continue;
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                        if !ticker.down.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        let action = ticker
+                            .machine
+                            .lock()
+                            .ok()
+                            .and_then(|mut machine| machine.waiting_for_hold().then(|| machine.tick(Instant::now())).flatten());
+                        if let Some(action) = action {
+                            // The dictation now owns the opened microphone.
+                            ticker.primed.store(false, Ordering::SeqCst);
+                            ticker.sink.act(action);
+                        }
                     }
                 })?;
             Ok(Self { shared })
@@ -380,6 +394,11 @@ pub mod tap {
                 let Some(pressed) = pressed else { return event };
                 if pressed == shared.down.swap(pressed, Ordering::SeqCst) {
                     return event; // Repeated flag state.
+                }
+                if pressed {
+                    if let Some(ticker) = shared.hold_ticker.get() {
+                        ticker.unpark();
+                    }
                 }
                 let dictating = shared.sink.dictating();
                 let (action, waiting) = shared

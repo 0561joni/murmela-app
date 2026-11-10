@@ -33,6 +33,8 @@ export function OverlayWaveform({
   target.current = { level, mode };
   const sink = useRef(onLevel);
   sink.current = onLevel;
+  /** Restarts the animation after it stopped at rest. */
+  const wake = useRef<() => void>(() => undefined);
 
   useEffect(() => {
     const element = container.current;
@@ -62,18 +64,32 @@ export function OverlayWaveform({
         span.style.transform = `scaleY(${heights[index].toFixed(3)})`;
       });
       sink.current?.(current === "listening" ? smoothed : current === "processing" ? 0.25 : 0);
+      // At rest and settled: nothing left to animate.
+      return current === "rest" && heights.every((height) => Math.abs(height - 0.14) < 0.001);
     };
 
     if (reducedMotion()) {
       paint(0);
       return;
     }
-    let frame = requestAnimationFrame(function loop(now) {
-      paint(now);
-      frame = requestAnimationFrame(loop);
-    });
-    return () => cancelAnimationFrame(frame);
+    let frame = 0;
+    const loop = (now: number) => {
+      frame = paint(now) ? 0 : requestAnimationFrame(loop);
+    };
+    wake.current = () => {
+      if (!frame) frame = requestAnimationFrame(loop);
+    };
+    wake.current();
+    return () => {
+      cancelAnimationFrame(frame);
+      wake.current = () => undefined;
+    };
   }, [bars]);
+
+  // The loop stops at rest; any change of mode starts it again.
+  useEffect(() => {
+    wake.current();
+  }, [mode]);
 
   // Reduced motion: no animation loop, but still follow the level.
   useEffect(() => {

@@ -1,0 +1,126 @@
+import { useEffect, useSyncExternalStore } from "react";
+
+/** What Murmela knows about the feedback this Mac has sent (see src-tauri/src/feedback.rs). */
+export interface FeedbackStatus {
+  sentCount: number;
+  /** Show the one-time "What would make Murmela better?" card now. */
+  promptDue: boolean;
+  /** Sent feedback at least once, so early-access updates may be turned on. */
+  insider: boolean;
+  /** Early-access (Insider) updates are on. */
+  insiderUpdates: boolean;
+}
+
+export interface FeedbackDraft {
+  message: string;
+  email?: string | null;
+  creditName?: string | null;
+}
+
+const OPEN_FEEDBACK_EVENT = "murmela:open-feedback";
+
+function isTauriRuntime() {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+async function invoke<T>(command: string, payload?: Record<string, unknown>) {
+  const { invoke: tauriInvoke } = await import("@tauri-apps/api/core");
+  return tauriInvoke<T>(command, payload);
+}
+
+/** Browser preview only: `?feedback-prompt` shows the one-time card, `?insider` acts as if feedback was sent. */
+let mockStatus: FeedbackStatus = (() => {
+  const query = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : new URLSearchParams();
+  const insider = query.has("insider");
+  return { sentCount: insider ? 1 : 0, promptDue: query.has("feedback-prompt"), insider, insiderUpdates: false };
+})();
+
+export async function getFeedbackStatus(): Promise<FeedbackStatus> {
+  if (!isTauriRuntime()) return mockStatus;
+  return invoke<FeedbackStatus>("get_feedback_status");
+}
+
+export async function sendFeedback(draft: FeedbackDraft): Promise<FeedbackStatus> {
+  if (!isTauriRuntime()) {
+    if (!draft.message.trim()) throw new Error("Write a few words first.");
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    mockStatus = { ...mockStatus, sentCount: mockStatus.sentCount + 1, promptDue: false, insider: true };
+    return mockStatus;
+  }
+  return invoke<FeedbackStatus>("send_feedback", { draft });
+}
+
+export async function dismissFeedbackPrompt(): Promise<FeedbackStatus> {
+  if (!isTauriRuntime()) {
+    mockStatus = { ...mockStatus, promptDue: false };
+    return mockStatus;
+  }
+  return invoke<FeedbackStatus>("dismiss_feedback_prompt");
+}
+
+export async function setInsiderUpdates(enabled: boolean): Promise<FeedbackStatus> {
+  if (!isTauriRuntime()) {
+    if (enabled && !mockStatus.insider) throw new Error("Send feedback once to get early access.");
+    mockStatus = { ...mockStatus, insiderUpdates: enabled };
+    return mockStatus;
+  }
+  return invoke<FeedbackStatus>("set_insider_updates", { enabled });
+}
+
+/** Opens the Send feedback window from anywhere in the main window. */
+export function openFeedback() {
+  window.dispatchEvent(new Event(OPEN_FEEDBACK_EVENT));
+}
+
+export function onOpenFeedback(handler: () => void) {
+  window.addEventListener(OPEN_FEEDBACK_EVENT, handler);
+  return () => window.removeEventListener(OPEN_FEEDBACK_EVENT, handler);
+}
+
+// One shared copy, so the card, the Updates switch and the window agree the moment feedback is sent.
+let current: FeedbackStatus | null = null;
+let loading: Promise<void> | null = null;
+const listeners = new Set<() => void>();
+
+function publish(next: FeedbackStatus) {
+  current = next;
+  listeners.forEach((listener) => listener());
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function load() {
+  loading ??= getFeedbackStatus()
+    .then(publish)
+    .catch(() => {
+      loading = null;
+    });
+  return loading;
+}
+
+/** Test helper: forget the cached status between tests. */
+export function resetFeedbackCache() {
+  current = null;
+  loading = null;
+  listeners.forEach((listener) => listener());
+}
+
+export function useFeedback() {
+  const status = useSyncExternalStore(subscribe, () => current);
+  useEffect(() => {
+    void load();
+  }, []);
+  return {
+    status,
+    send: async (draft: FeedbackDraft) => {
+      const next = await sendFeedback(draft);
+      publish(next);
+      return next;
+    },
+    dismissPrompt: async () => publish(await dismissFeedbackPrompt()),
+    setInsiderUpdates: async (enabled: boolean) => publish(await setInsiderUpdates(enabled)),
+  };
+}

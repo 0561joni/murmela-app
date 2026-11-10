@@ -664,7 +664,7 @@ function TranslationQuestion({ onAnswer }: { onAnswer: (yes: boolean) => void })
       <p className="first-run-question">Do you want Murmela to translate what you dictate?</p>
       <p className="first-run-lead">
         For example, speak German and have English text appear. Not sure? Choose No; you can turn translation on
-        later in Settings → Languages.
+        later in Settings → Translation.
       </p>
       <div className="first-run-choices">
         <button type="button" className="first-run-choice" onClick={() => onAnswer(false)}>
@@ -721,7 +721,7 @@ function LanguagesStep({
       </p>
       <p className="first-run-lead">
         Pick the languages you want to translate into. While dictating, a key switches between them and back to
-        the language you spoke. You can change this any time in Settings → Languages.
+        the language you spoke. You can change this any time in Settings → Translation.
       </p>
       <fieldset className="first-run-languages">
         <legend className="sr-only">Translate into</legend>
@@ -784,7 +784,7 @@ function LanguagesStep({
           {noRoom ? (
             <p className="notice-text" role="status">
               There isn't enough free disk space for a translation engine right now. Your languages are saved; free
-              up some space and download an engine later in Settings → Languages.
+              up some space and download an engine later in Settings → Translation.
             </p>
           ) : needsDownload ? (
             <p className="first-run-note">

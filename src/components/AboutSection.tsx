@@ -9,6 +9,8 @@ import {
 import { describeError } from "../lib/formatting";
 import { GEMMA_NOTICE } from "./GemmaTermsDialog";
 import { UpdatesCard } from "./UpdatesCard";
+import { openFeedback } from "../hooks/useFeedback";
+import { FEEDBACK_THANKS } from "../lib/feedbackThanks";
 
 interface ModelCredit {
   name: string;
@@ -167,6 +169,29 @@ export function AboutSection({
             {version ? `Version ${version} · ` : ""}Speech to text that stays on this computer.
           </p>
         </div>
+      </article>
+
+      <article className="glass-subtle settings-card settings-card-wide" aria-label="Feedback">
+        <h3>Feedback</h3>
+        <div className="setting-row">
+          <div className="setting-copy">
+            <p className="muted">
+              A missing feature, something that annoys you, a word Murmela keeps getting wrong: tell me. I read every
+              message myself. Everyone who writes becomes a Murmela Insider: early access to new features, and Mela's
+              Aurora look.
+            </p>
+          </div>
+          <div className="setting-control">
+            <button type="button" className="button button-primary" onClick={openFeedback}>
+              Send feedback
+            </button>
+          </div>
+        </div>
+        {FEEDBACK_THANKS.length > 0 ? (
+          <p className="muted about-thanks">
+            <strong>Thanks to</strong> {FEEDBACK_THANKS.join(", ")}, whose ideas shaped Murmela.
+          </p>
+        ) : null}
       </article>
 
       <UpdatesCard autoUpdateEnabled={autoUpdateEnabled} saving={saving} onToggleAutoUpdate={onToggleAutoUpdate} />

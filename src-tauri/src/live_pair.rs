@@ -43,6 +43,10 @@ const BACKOFF: [Duration; 3] = [
 ];
 /// With "Keep models loaded" off, the helper exits this long after its last use.
 const IDLE_EXIT: Duration = Duration::from_secs(60);
+/// With it on, Macs with less RAM than this still release the models
+/// (about 1.4 GB) after `LOW_RAM_IDLE_EXIT` without a dictation.
+const RESIDENT_RAM: u64 = 16 * 1024 * 1024 * 1024;
+const LOW_RAM_IDLE_EXIT: Duration = Duration::from_secs(10 * 60);
 /// After a critical memory event, reload this long after pressure is normal.
 const PRESSURE_RELOAD_DELAY: Duration = Duration::from_secs(60);
 const TICK: Duration = Duration::from_secs(1);
@@ -151,7 +155,10 @@ pub(crate) struct Config {
     pub nemotron: PathBuf,
     pub parakeet: PathBuf,
     pub chunk_ms: u32,
+    /// Load the models before the first press and keep them ready.
     pub keep_loaded: bool,
+    /// Release the models this long after the last dictation; None: never.
+    pub idle_exit: Option<Duration>,
 }
 impl Config {
     /// The loaded models match, whatever the residency policy.
@@ -189,7 +196,21 @@ pub(crate) fn config_for(
         parakeet: root.join("parakeet"),
         chunk_ms: settings.live_pair_chunk_ms,
         keep_loaded: settings.live_pair_keep_loaded,
+        idle_exit: idle_exit(settings.live_pair_keep_loaded, crate::memory_pressure::installed_bytes()),
     })
+}
+
+/// How long the models stay loaded after the last dictation. "Keep loaded"
+/// means for good from 16 GB of RAM, and for 10 minutes below that (unknown
+/// RAM counts as below).
+pub(crate) fn idle_exit(keep_loaded: bool, installed_bytes: Option<u64>) -> Option<Duration> {
+    if !keep_loaded {
+        return Some(IDLE_EXIT);
+    }
+    match installed_bytes {
+        Some(bytes) if bytes >= RESIDENT_RAM => None,
+        _ => Some(LOW_RAM_IDLE_EXIT),
+    }
 }
 
 /// Language hint: automatic, or one of the Latin-script languages that both
@@ -205,7 +226,7 @@ pub(crate) fn source_language(settings: &crate::settings::AppSettings) -> Result
         .unwrap_or_default();
     match code.as_str() {
         "de" | "en" | "es" | "fr" | "it" | "pt" => Ok(code),
-        _ => bail!("LIVE_PAIR_SETUP: Live dictation doesn't support this language. Choose Automatic or one of its languages under Settings → Languages → Language you speak."),
+        _ => bail!("LIVE_PAIR_SETUP: Live dictation doesn't support this language. Choose Automatic or one of its languages under Settings → Dictation → Language you speak."),
     }
 }
 
@@ -829,10 +850,12 @@ fn tick(inner: &Inner, woke: bool, now: Instant) {
         );
         return;
     }
-    if !config.keep_loaded {
-        if slot.process.is_some() && now >= last_used + IDLE_EXIT {
+    let idle_over = config.idle_exit.is_some_and(|idle| now >= last_used + idle);
+    if idle_over || !config.keep_loaded {
+        if idle_over && slot.process.is_some() {
             slot.process = None;
             slot.loaded = None;
+            eprintln!("[live-pair] unloaded after {:?} without a dictation", config.idle_exit.unwrap_or_default());
         }
         if slot.process.is_none() {
             set_status(

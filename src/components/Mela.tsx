@@ -1,5 +1,5 @@
 import { useId, type CSSProperties } from "react";
-import type { MelaFlag, MelaMood } from "../lib/mela";
+import { useMelaLook, type MelaFlag, type MelaLook, type MelaMood } from "../lib/mela";
 import "../mela.css";
 
 interface MelaProps {
@@ -12,14 +12,17 @@ interface MelaProps {
   flag?: MelaFlag | null;
   /** Ducked out of sight (the pill is closing). */
   away?: boolean;
+  /** Overrides the chosen look (Settings preview). */
+  look?: MelaLook;
 }
 
 /** Mela the marmot. Purely decorative: hidden from assistive technology and never clickable. */
-export function Mela({ mood, place, level = 0, flag = null, away = false }: MelaProps) {
+export function Mela({ mood, place, level = 0, flag = null, away = false, look }: MelaProps) {
+  const chosen = useMelaLook();
   const css = { "--mela-level": level.toFixed(3) } as CSSProperties;
   return (
     <div
-      className={`mela mela-${place}${away ? " is-away" : ""}${flag ? " has-flag" : ""}`}
+      className={`mela mela-${place} mela-look-${look ?? chosen}${away ? " is-away" : ""}${flag ? " has-flag" : ""}`}
       data-mood={mood}
       style={css}
       aria-hidden="true"
@@ -87,6 +90,7 @@ function Crystal({ flag }: { flag: MelaFlag | null }) {
       <defs>
         <linearGradient id={`${id}-glass`} x1="0" y1="0" x2="0" y2="1">
           <stop offset="0" stopColor="var(--mela-glass-top)" />
+          <stop offset="0.5" stopColor="var(--mela-glass-mid)" />
           <stop offset="1" stopColor="var(--mela-glass-bottom)" />
         </linearGradient>
         <linearGradient id={`${id}-paw`} x1="0" y1="0" x2="0" y2="1">
@@ -96,7 +100,7 @@ function Crystal({ flag }: { flag: MelaFlag | null }) {
         <linearGradient id={`${id}-rim`} x1="0.2" y1="0" x2="0.8" y2="1">
           <stop offset="0" stopColor="#ffffff" stopOpacity={0.95} />
           <stop offset="0.45" stopColor="#ffffff" stopOpacity={0.25} />
-          <stop offset="1" stopColor="#8b5cff" stopOpacity={0.55} />
+          <stop offset="1" stopColor="var(--mela-rim-tint)" stopOpacity={0.55} />
         </linearGradient>
         <linearGradient id={`${id}-volume`} x1="0" y1="0" x2="1" y2="0">
           <stop offset="0" stopColor="#ffffff" stopOpacity={0.22} />
@@ -104,8 +108,8 @@ function Crystal({ flag }: { flag: MelaFlag | null }) {
           <stop offset="1" stopColor="var(--mela-glass-shade)" />
         </linearGradient>
         <radialGradient id={`${id}-caustic`} cx="0.62" cy="0.92" r="0.55">
-          <stop offset="0" stopColor="#e25cff" stopOpacity={0.42} />
-          <stop offset="0.45" stopColor="#3c5bff" stopOpacity={0.22} />
+          <stop offset="0" stopColor="#e25cff" stopOpacity="var(--mela-caustic-strength)" />
+          <stop offset="0.45" stopColor="#3c5bff" stopOpacity="var(--mela-caustic-mid)" />
           <stop offset="1" stopColor="#22c7ff" stopOpacity={0} />
         </radialGradient>
         <radialGradient id={`${id}-sheen`} cx="0.3" cy="0.18" r="0.5">
@@ -132,6 +136,8 @@ function Crystal({ flag }: { flag: MelaFlag | null }) {
         {limb(["egg"], "M69 58Q82 46 80 29")}
         {limb(["happy"], "M69 58Q81 52 82 41")}
         {limb(["lang"], "M69 58Q80 52 80 44")}
+        {/* Aurora only: a small four-point sparkle above the left ear (the flag stands on the right) */}
+        <path className="mela-aurora-sparkle" d="M19 5.6Q19.45 8.55 22.4 9Q19.45 9.45 19 12.4Q18.55 9.45 15.6 9Q18.55 8.55 19 5.6Z" />
         <g className="mela-crystal-flag">
           <line x1={80} y1={44} x2={80} y2={7} className="mela-crystal-pole" />
           {flag ? <FlagShape flag={flag} x={80} y={7} w={18} h={12} /> : null}

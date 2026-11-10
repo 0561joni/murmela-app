@@ -394,21 +394,77 @@ pub fn frontmost_app() -> Option<FrontmostApp> {
     use objc2::msg_send;
     use objc2::rc::autoreleasepool;
     use objc2::runtime::{AnyClass, AnyObject};
-    use objc2_foundation::NSString;
 
     autoreleasepool(|_| unsafe {
         let workspace: *mut AnyObject = msg_send![AnyClass::get(c"NSWorkspace")?, sharedWorkspace];
         let app: *mut AnyObject = msg_send![workspace.as_ref()?, frontmostApplication];
-        let app = app.as_ref()?;
-        let pid: i32 = msg_send![app, processIdentifier];
-        let bundle_id: *mut NSString = msg_send![app, bundleIdentifier];
-        let name: *mut NSString = msg_send![app, localizedName];
-        Some(FrontmostApp {
-            pid,
-            bundle_id: bundle_id.as_ref().map(|id| id.to_string()).unwrap_or_default(),
-            name: name.as_ref().map(|name| name.to_string()),
-        })
+        Some(running_app(app.as_ref()?))
     })
+}
+
+/// Reads an `NSRunningApplication`.
+///
+/// # Safety
+/// `app` must be an `NSRunningApplication`.
+unsafe fn running_app(app: &objc2::runtime::AnyObject) -> FrontmostApp {
+    use objc2::msg_send;
+    use objc2_foundation::NSString;
+
+    let pid: i32 = msg_send![app, processIdentifier];
+    let bundle_id: *mut NSString = msg_send![app, bundleIdentifier];
+    let name: *mut NSString = msg_send![app, localizedName];
+    FrontmostApp {
+        pid,
+        bundle_id: bundle_id.as_ref().map(|id| id.to_string()).unwrap_or_default(),
+        name: name.as_ref().map(|name| name.to_string()),
+    }
+}
+
+/// Calls `on_activate` on the main thread with each app that comes to the
+/// front, from NSWorkspace's notification (no polling, no permission).
+/// Returns false when the observer could not be added.
+pub fn observe_app_activation(on_activate: impl Fn(FrontmostApp) + 'static) -> bool {
+    use block2::RcBlock;
+    use objc2::msg_send;
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_foundation::NSString;
+    use std::ptr::NonNull;
+
+    let name = NSString::from_str("NSWorkspaceDidActivateApplicationNotification");
+    let key = NSString::from_str("NSWorkspaceApplicationKey");
+    let block = RcBlock::new(move |notification: NonNull<AnyObject>| {
+        autoreleasepool(|_| unsafe {
+            let info: *mut AnyObject = msg_send![notification.as_ref(), userInfo];
+            let Some(info) = info.as_ref() else { return };
+            let app: *mut AnyObject = msg_send![info, objectForKey: &*key];
+            if let Some(app) = app.as_ref() {
+                on_activate(running_app(app));
+            }
+        })
+    });
+    unsafe {
+        let Some(class) = AnyClass::get(c"NSWorkspace") else {
+            return false;
+        };
+        let workspace: *mut AnyObject = msg_send![class, sharedWorkspace];
+        let Some(workspace) = workspace.as_ref() else {
+            return false;
+        };
+        let center: *mut AnyObject = msg_send![workspace, notificationCenter];
+        let Some(center) = center.as_ref() else {
+            return false;
+        };
+        // The centre copies the block and keeps the observer until the app quits.
+        let observer: *mut AnyObject = msg_send![
+            center,
+            addObserverForName: &*name,
+            object: std::ptr::null::<AnyObject>(),
+            queue: std::ptr::null::<AnyObject>(),
+            usingBlock: &*block
+        ];
+        !observer.is_null()
+    }
 }
 
 fn paste_target_from(pid: i32, bundle_id: &str, own_pid: u32) -> Option<PasteTarget> {

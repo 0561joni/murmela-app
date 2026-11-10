@@ -68,6 +68,54 @@ export function useMelaEnabled() {
   return enabled;
 }
 
+/**
+ * Mela's look. Crystal is everyone's; Aurora (the logo colours in her glass) is a thank-you for Murmela
+ * Insiders, people who sent feedback. Like the on/off switch it is a per-Mac preference in localStorage, read
+ * by the main window and the overlay. `?mela-look=aurora` overrides it in the browser preview.
+ */
+export type MelaLook = "crystal" | "aurora";
+const LOOK_KEY = "murmela-mela-look";
+
+export function readMelaLook(): MelaLook {
+  try {
+    const fromQuery = new URLSearchParams(window.location.search).get("mela-look");
+    if (fromQuery) return fromQuery === "aurora" ? "aurora" : "crystal";
+  } catch {
+    /* No query in this context. */
+  }
+  try {
+    return localStorage.getItem(LOOK_KEY) === "aurora" ? "aurora" : "crystal";
+  } catch {
+    return "crystal";
+  }
+}
+
+export function setMelaLook(look: MelaLook) {
+  try {
+    localStorage.setItem(LOOK_KEY, look);
+  } catch {
+    /* Storage is optional. */
+  }
+  subscribers.forEach((notify) => notify());
+}
+
+export function useMelaLook() {
+  const [look, setLook] = useState(readMelaLook);
+  useEffect(() => {
+    const update = () => setLook(readMelaLook());
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === LOOK_KEY) update();
+    };
+    subscribers.add(update);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      subscribers.delete(update);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+  return look;
+}
+
 /** Simple three-band flags, enough to recognise the target language at 20 px. */
 export interface MelaFlag {
   bands: string[];

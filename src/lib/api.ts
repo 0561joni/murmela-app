@@ -696,6 +696,7 @@ const mockFreeLicense: LicenseStatus = {
   pro: false,
   tier: null,
   updatesUntil: null,
+  proUntil: null,
   releaseDate: "2026-10-16",
   keyHint: null,
   licensedTo: null,
@@ -703,13 +704,17 @@ const mockFreeLicense: LicenseStatus = {
 };
 
 /** Browser preview only: `?pro` shows the app as if a Pro license were active, `?lifetime` a Lifetime
- * license, and `?pro-ended` a Pro license whose update year ended before this version. */
+ * license, `?pro-ended` a Pro license whose update year ended before this version, `?trial` a running trial
+ * and `?trial-ended` one that's over. */
 let mockLicense: LicenseStatus = (() => {
   const query = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : new URLSearchParams();
   const key = { keyHint: "••••4D51", licensedTo: "Ada Lovelace", activatedAt: "2026-10-14T12:00:00Z" };
   if (query.has("lifetime")) return { ...mockFreeLicense, ...key, pro: true, tier: "lifetime" };
   if (query.has("pro")) return { ...mockFreeLicense, ...key, pro: true, tier: "pro", updatesUntil: "2027-10-14" };
   if (query.has("pro-ended")) return { ...mockFreeLicense, ...key, tier: "pro", updatesUntil: "2026-09-30" };
+  const inDays = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+  if (query.has("trial")) return { ...mockFreeLicense, ...key, pro: true, tier: "trial", proUntil: inDays(41) };
+  if (query.has("trial-ended")) return { ...mockFreeLicense, ...key, tier: "trial", proUntil: inDays(-3) };
   return mockFreeLicense;
 })();
 
@@ -742,6 +747,33 @@ export async function deactivateLicense(): Promise<LicenseStatus> {
     return mockLicense;
   }
   return invoke<LicenseStatus>("deactivate_license");
+}
+
+/** The invite link this Mac asked for before ("Invite a friend" in Settings → License), if any. */
+export interface ReferralLink {
+  code: string;
+  link: string;
+  /** Where rewards are sent. */
+  email: string;
+}
+
+let mockReferralLink: ReferralLink | null = null;
+
+export async function getReferralLink(): Promise<ReferralLink | null> {
+  if (!isTauriRuntime()) return mockReferralLink;
+  return invoke<ReferralLink | null>("get_referral_link");
+}
+
+/** Asks murmela.com for the invite link. Sends the address (for rewards) and optional first name, nothing else. */
+export async function requestReferralLink(email: string, firstName: string | null): Promise<ReferralLink> {
+  if (!isTauriRuntime()) {
+    const address = email.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) throw new Error("Enter the email address where your rewards should go.");
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    mockReferralLink = { code: "FRIENDK7QM", link: "https://murmela.com/r/FRIENDK7QM", email: address };
+    return mockReferralLink;
+  }
+  return invoke<ReferralLink>("request_referral_link", { email, firstName });
 }
 
 /** Browser preview only: `?license-link=KEY` behaves as if Murmela was opened from an activation link. */

@@ -243,7 +243,7 @@ describe("Settings speaker identification", () => {
     apiMocks.listDownloadableModels.mockResolvedValue([asrModel, translationModel]);
     apiMocks.getModelTermsStatus.mockResolvedValue({ required: true, accepted: false });
     render(<Harness onSave={vi.fn()} onReload={vi.fn().mockResolvedValue(undefined)} />);
-    fireEvent.click(screen.getByRole("button", { name: "Languages" }));
+    fireEvent.click(screen.getByRole("button", { name: "Translation" }));
     fireEvent.click(await screen.findByRole("button", { name: "Download TranslateGemma 12B Q6_K" }));
 
     const dialog = await screen.findByRole("dialog", { name: "Gemma Terms of Use" });
@@ -331,7 +331,7 @@ describe("Settings speaker identification", () => {
   it("captures the language shortcut separately and restores registration before saving", async () => {
     const save = vi.fn();
     render(<Harness onSave={save} onReload={vi.fn()} />);
-    fireEvent.click(screen.getByRole("button", { name: "Languages" }));
+    fireEvent.click(screen.getByRole("button", { name: "Translation" }));
     fireEvent.click(screen.getByRole("button", { name: "Set language shortcut" }));
     await screen.findByText("Press a shortcut… Esc to cancel");
     expect(apiMocks.suspendShortcutCapture).toHaveBeenCalledTimes(1);
@@ -345,13 +345,13 @@ describe("Settings speaker identification", () => {
 
   it("says the language shortcut is off while translating while dictating is off", async () => {
     const { unmount } = render(<Harness onSave={vi.fn()} onReload={vi.fn()} initial={{ shortcut: "Fn" }} />);
-    fireEvent.click(screen.getByRole("button", { name: "Languages" }));
+    fireEvent.click(screen.getByRole("button", { name: "Translation" }));
     expect(screen.getByText(/^Off\. Turn on Translate while you dictate/)).toBeTruthy();
     expect(screen.queryByText(/^Switches Original/)).toBeNull();
     unmount();
 
     render(<Harness onSave={vi.fn()} onReload={vi.fn()} initial={{ shortcut: "Fn", translationEnabled: true }} />);
-    fireEvent.click(screen.getByRole("button", { name: "Languages" }));
+    fireEvent.click(screen.getByRole("button", { name: "Translation" }));
     expect(screen.getByText(/^Switches Original/)).toBeTruthy();
     expect(screen.getByText(/^Or hold/)).toBeTruthy();
     expect(screen.queryByText(/^Off\./)).toBeNull();
@@ -360,7 +360,7 @@ describe("Settings speaker identification", () => {
   it("chooses which languages the language shortcut visits", async () => {
     const save = vi.fn();
     render(<Harness onSave={save} onReload={vi.fn()} initial={{ translationEnabled: true, translationCycleLanguages: ["en", "fr"] }} />);
-    fireEvent.click(screen.getByRole("button", { name: "Languages" }));
+    fireEvent.click(screen.getByRole("button", { name: "Translation" }));
     expect(screen.getByText(/^Switches Original → English → Français between/)).toBeTruthy();
     const picker = screen.getByRole("group", { name: "Translate into" });
     fireEvent.click(within(picker).getByRole("checkbox", { name: "Polski" }));
@@ -390,7 +390,7 @@ describe("Settings speaker identification", () => {
   it("chooses the spoken language", async () => {
     const save = vi.fn();
     render(<Harness onSave={save} onReload={vi.fn()} />);
-    fireEvent.click(screen.getByRole("button", { name: "Languages" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dictation" }));
     const select = screen.getByRole("combobox", { name: "Language you speak" }) as HTMLSelectElement;
     expect(select.value).toBe("auto");
     fireEvent.change(select, { target: { value: "de" } });
@@ -411,7 +411,7 @@ describe("Settings speaker identification", () => {
   it("keeps Control and Command apart when capturing a shortcut on macOS", async () => {
     const save = vi.fn();
     render(<Harness onSave={save} onReload={vi.fn()} />);
-    fireEvent.click(screen.getByRole("button", { name: "Languages" }));
+    fireEvent.click(screen.getByRole("button", { name: "Translation" }));
     expect(screen.getByText("⌃+⌥+L")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Set language shortcut" }));
     await screen.findByText("Press a shortcut… Esc to cancel");

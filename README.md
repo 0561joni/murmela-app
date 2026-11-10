@@ -21,12 +21,12 @@ or drop the file on the window) between English, German, French, Spanish (Spain 
 Argentina), Italian, Portuguese (Brazil), Dutch and Polish. It translates while you
 type, paragraph by paragraph, and only re-translates paragraphs you change. It needs
 TranslateGemma 12B (best quality) or TranslateGemma 4B (compact, for Macs with less
-free memory), downloaded from the screen or from Settings → Dictation. Finished
+free memory), downloaded from the screen or from Settings → Translation. Finished
 translations go to the Library (*Translations*) while history is on.
 
 ## Dictation translation
 
-In **Settings → Models → Local translation**, download TranslateGemma 12B Q6_K
+In **Settings → Translation**, download TranslateGemma 12B Q6_K
 (9.66 GB). The verified download enables the language shortcut. Dictate in German
 or English and press **⌃⌥L** between dictations (or hold the dictation key and
 press → / ←) to cycle through **Original →
@@ -155,7 +155,7 @@ deployment target.
 
 ## Models
 
-Models are downloaded from Settings → Models. Whisper `ggml-*.bin` files placed in
+Models are downloaded from Settings → Engines. Whisper `ggml-*.bin` files placed in
 the models folder by hand are listed as custom models, for example:
 
 - `ggml-small.bin` -> `balanced`
@@ -177,7 +177,7 @@ their own. Building needs an arm64 Python 3.10 or newer (Homebrew, python.org, p
 or `uv`; set `MURMELA_PYTHON` to pick one), CMake, and network access the first time;
 the packaged app never uses the system `python3`.
 
-Settings → Models shows the models folder and opens it in Finder.
+Settings → Engines shows the models folder and opens it in Finder.
 
 ## Building from source
 
