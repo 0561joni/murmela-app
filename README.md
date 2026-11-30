@@ -1,12 +1,44 @@
 # Murmela
 
-Private dictation, translation and transcription that run entirely on your Mac.
-Murmela is a Tauri 2 app (Rust backend, React + TypeScript frontend) for Macs with
-Apple silicon and macOS 11 or later.
+**Dictation, translation and transcription that never leave your Mac.**
+No cloud option, no account, no telemetry. You can check every one of those claims in this repository.
 
-This is the source code of the app and of its browser helper. The signed and
-notarized app, with automatic updates, is at [murmela.com](https://murmela.com/).
-Buying Murmela Pro there is how the project is paid for.
+[**Download for Mac**](https://murmela.com/?ref=github) · Free · Apple silicon, macOS 11+ ·
+[Security details](https://murmela.com/security/) · [Website](https://murmela.com/?ref=github)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/dictate-listening-dark.jpg">
+  <img alt="Murmela's Dictate screen while it listens" src="docs/img/dictate-listening-light.jpg" width="720">
+</picture>
+
+## Why Murmela
+
+- **Nothing to switch off.** Speech recognition, translation and transcription all run on your Mac. There is no cloud mode, so nobody can turn one on by mistake.
+- **Translate as you speak, offline.** Dictate in one language and paste in another: nine languages (English, German, French, Spanish (Spain and Argentina), Italian, Portuguese (Brazil), Dutch, Polish), in any direction.
+- **Long recordings with speakers.** Transcribe audio and video files of up to six hours, and record calls without a bot joining.
+- **Made for confidential work.** For people who dictate other people's matters: patients, clients, sources, research participants.
+- **Pay once, or not at all.** Every speech model is free with no word cap. Pro is $19 once and pays for the project.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/translate-dark.jpg">
+  <img alt="The Translate screen: German text on the left, its English translation on the right, translated on the Mac" src="docs/img/translate-light.jpg" width="720">
+</picture>
+
+## Check it yourself
+
+1. Turn Wi-Fi off after the models are downloaded. Dictation, translation and transcription keep working.
+2. Watch the app with [Little Snitch](https://www.obdev.at/products/littlesnitch/) or [LuLu](https://objective-see.org/products/lulu.html): it only ever contacts the four hosts listed under [Network activity](#network-activity).
+3. Read [`src-tauri/src/network_activity.rs`](src-tauri/src/network_activity.rs): every request goes through it, and a unit test fails if any other file talks to the network.
+4. Build it yourself (see [Building from source](#building-from-source)).
+
+If Murmela is useful to you, a ⭐ helps other people find it.
+
+## What it does
+
+The signed and notarized app, with automatic updates you can switch off, is at
+[murmela.com](https://murmela.com/?ref=github). Murmela is a Tauri 2 app (Rust backend,
+React + TypeScript frontend). This repository holds the source of the app and of its
+browser helper.
 
 - Dictate into any app with the 🌐 fn key, a key combination or Right ⌥.
 - Translate while you dictate, or translate typed, pasted or opened text
@@ -75,9 +107,10 @@ Call sound uses a Core Audio process tap on macOS 14.4+.
 
 ## Network activity
 
-Murmela works offline. It can only contact three places, and refuses any other
+Murmela works offline. It can only contact four places, and refuses any other
 host: Hugging Face (model downloads), GitHub (the optional update check and
-update download) and Lemon Squeezy (activating or deactivating Murmela Pro).
+update download), Lemon Squeezy (activating or deactivating Murmela Pro) and
+murmela.com (only when you press Send on feedback you wrote, or ask for an invite link).
 **Settings → General → Network activity** lists them and logs every connection
 Murmela made, with date, destination, purpose and size. There is no analytics,
 crash reporting or telemetry. While recording a call, Murmela also listens on
