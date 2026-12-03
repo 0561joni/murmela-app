@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { loadFirstRunProgress, saveFirstRunProgress, type SetupStep } from "../lib/firstRunProgress";
+import { usePermissionName } from "../hooks/usePermissionName";
 import murmelaMark from "../assets/murmela-mark.png";
 import { Button, Progress } from "../components/Feedback";
 import { AppIcon } from "../components/IconButton";
@@ -15,7 +17,7 @@ import {
 import { GemmaTermsDialog } from "../components/GemmaTermsDialog";
 import { COMPACT_TRANSLATION_MODEL_ID, getTranslatorStatus } from "../lib/textTranslation";
 import { getDictationOutputState, listenDictationOutput, OUTPUT_MODES } from "../lib/translationApi";
-import { describeError, FN_KEY_SHORTCUT, formatBytes, formatShortcutForDisplay, isOneKeyShortcut, readableError } from "../lib/formatting";
+import { describeError, FN_KEY_SHORTCUT, RIGHT_OPTION_SHORTCUT, formatBytes, formatShortcutForDisplay, isOneKeyShortcut, readableError } from "../lib/formatting";
 import { GlobeKeyNotice } from "../components/GlobeKeyNotice";
 import { getModelPresentation } from "../lib/modelPresentation";
 import type {
@@ -44,15 +46,26 @@ const DISK_HEADROOM_BYTES = 1_000_000_000;
 const FIRST_RUN_PITCH: Record<string, string> = {
   "live-pair":
     "Words appear while you speak and are pasted the moment you let go. Made for the shortcut.",
-  "qwen3-asr-1.7b-bf16":
-    "Very accurate in German, English and French, also when you mix them. Takes a couple of seconds after you stop.",
+  "qwen3-asr-1.7b-q6-k":
+    "Very accurate in German, English and French, also when you mix them. Ready about a second after you stop.",
   "ggml-large-v3-turbo-q5_0-bin":
-    "The smallest download and works in almost any language, but makes more mistakes.",
+    "The smallest download and works in almost any language, but makes more mistakes when you mix languages.",
+};
+
+// What each engine is best at, from the FLEURS benchmark (Nov 2026, MacBook Pro M3 Pro;
+// Qwen on the GPU measured Dec 2026):
+// all three got 3–4 words in 100 wrong; they differ in waiting time, languages and size.
+const FIRST_RUN_FACTS: Record<string, string[]> = {
+  "live-pair": ["Text ready in about 0.2 s", "English, German, Spanish, French, Italian, Portuguese"],
+  "qwen3-asr-1.7b-q6-k": ["About 1 s wait", "Good with mixed German, English, French"],
+  "ggml-large-v3-turbo-q5_0-bin": ["About 1 s wait", "Close to 100 languages"],
 };
 
 const CURATED_ORDER = Object.keys(FIRST_RUN_PITCH);
+/** Shown only when the user says they speak another language. */
+const WHISPER_TURBO_ID = "ggml-large-v3-turbo-q5_0-bin";
 
-type Step = 0 | 1 | 2 | 3;
+type Step = SetupStep;
 const STEP_TITLES = [
   "What Murmela needs",
   "Translate as you speak",
@@ -77,26 +90,35 @@ export interface FirstRunSetupProps {
 export function FirstRunSetup(props: FirstRunSetupProps) {
   const titleId = useId();
   const headingRef = useRef<HTMLHeadingElement>(null);
-  const [step, setStep] = useState<Step>(0);
+  // After a quit midway, setup picks up where it was (see firstRunProgress).
+  const [resumed] = useState(() => loadFirstRunProgress());
+  const [step, setStep] = useState<Step>(resumed?.step ?? 0);
   const [catalog, setCatalog] = useState<DownloadableModel[] | null>(null);
   const [freeSpace, setFreeSpace] = useState<number | null>(null);
   const [downloads, setDownloads] = useState<Record<string, ModelDownloadStatus>>({});
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   // The model the user committed to; it becomes the shortcut model once installed.
-  const [committedId, setCommittedId] = useState<string | null>(null);
+  const [committedId, setCommittedId] = useState<string | null>(resumed?.committedId ?? null);
   const pendingModel = useRef<string | null>(null);
   // Murmela downloads one model at a time: the rest wait here, in order.
   const [queue, setQueue] = useState<string[]>([]);
   const activeDownload = useRef<string | null>(null);
   // Translation: the languages picked in this setup and the engine that serves them.
-  const [languages, setLanguages] = useState<OutputLanguage[]>([]);
+  const [languages, setLanguages] = useState<OutputLanguage[]>(resumed?.languages ?? []);
   // The answer to "translate what you dictate?"; null until asked.
-  const [wantsTranslation, setWantsTranslation] = useState<boolean | null>(null);
-  const [translationModelId, setTranslationModelId] = useState<string | null>(null);
+  const [wantsTranslation, setWantsTranslation] = useState<boolean | null>(resumed?.wantsTranslation ?? null);
+  const [translationModelId, setTranslationModelId] = useState<string | null>(resumed?.translationModelId ?? null);
+  // Every model this setup started downloading, kept so a resumed setup can
+  // finish them.
+  const [downloadIds, setDownloadIds] = useState<string[]>(resumed?.downloadIds ?? []);
   const [recommendCompact, setRecommendCompact] = useState(true);
   const [termsOpen, setTermsOpen] = useState(false);
   const appliedModel = useRef<string | null>(null);
+
+  useEffect(() => {
+    saveFirstRunProgress({ step, committedId, wantsTranslation, languages, translationModelId, downloadIds });
+  }, [step, committedId, wantsTranslation, languages, translationModelId, downloadIds]);
   const onUseModel = useRef(props.onUseModel);
   onUseModel.current = props.onUseModel;
 
@@ -232,7 +254,23 @@ export function FirstRunSetup(props: FirstRunSetupProps) {
   /** Adds models to the download queue; they start one after the other. */
   function enqueue(ids: string[]) {
     setQueue((current) => [...current, ...ids.filter((id) => !current.includes(id))]);
+    setDownloadIds((current) => [...current, ...ids.filter((id) => !current.includes(id))]);
   }
+
+  // A resumed setup finishes the downloads it had started; each one goes on
+  // from its partial file.
+  const downloadsResumed = useRef(false);
+  useEffect(() => {
+    if (downloadsResumed.current || catalog === null || !resumed) return;
+    downloadsResumed.current = true;
+    if (resumed.committedId) pendingModel.current = resumed.committedId;
+    const unfinished = resumed.downloadIds.filter((id) =>
+      catalog.some((model) => model.id === id && !model.installed && model.availability === "available"),
+    );
+    if (unfinished.length > 0) enqueue(unfinished);
+    // Only depends on the catalog: it runs once, after it loaded.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catalog]);
 
   // Starts the next queued download whenever nothing is downloading.
   useEffect(() => {
@@ -274,7 +312,8 @@ export function FirstRunSetup(props: FirstRunSetupProps) {
   );
   // Until the user picks one: an installed engine, else the recommended one if it
   // fits on the disk, else one that does.
-  const translationPicked = useRef(false);
+  // A resumed setup keeps the translation engine it had.
+  const translationPicked = useRef(Boolean(resumed?.translationModelId));
   useEffect(() => {
     if (translationPicked.current || translationModels.length === 0) return;
     const installed = translationModels.find((model) => model.installed);
@@ -416,6 +455,8 @@ export function FirstRunSetup(props: FirstRunSetupProps) {
             onRequestMicrophone={props.onRequestMicrophone}
             onOpenMicrophoneSettings={props.onOpenMicrophoneSettings}
             onResolveAccessibility={props.onResolveAccessibility}
+            launchAtLogin={Boolean(props.settings?.launchAtLoginEnabled)}
+            onLaunchAtLogin={() => props.onSaveSettings({ launchAtLoginEnabled: true })}
           />
         ) : (
           <TryStep
@@ -428,6 +469,7 @@ export function FirstRunSetup(props: FirstRunSetupProps) {
             translating={languages.length > 0 || Boolean(props.settings?.translationEnabled)}
             translationDownload={translationDownload}
             onOpenShortcutSettings={props.onOpenShortcutSettings}
+            onUseRightOption={() => props.onSaveSettings({ shortcut: RIGHT_OPTION_SHORTCUT })}
           />
         )}
 
@@ -561,7 +603,15 @@ function NeedsStep({
   freeSpace: number | null;
   downloads: Record<string, ModelDownloadStatus>;
 }) {
-  const offered = candidates.filter((model) => !model.installed);
+  const permissionName = usePermissionName();
+  const [otherLanguage, setOtherLanguage] = useState(false);
+  // Whisper Turbo is for languages the others don't know: it is offered only
+  // when the user asks for another language (or it is already ticked).
+  const whisperOffered = otherLanguage || chosenIds.includes(WHISPER_TURBO_ID);
+  const whisperAvailable = candidates.some((model) => model.id === WHISPER_TURBO_ID && !model.installed);
+  const offered = candidates.filter(
+    (model) => !model.installed && (model.id !== WHISPER_TURBO_ID || whisperOffered),
+  );
   const recommendedId = offered.find((model) => fits(model, freeSpace))?.id;
   const chosenBytes = offered
     .filter((model) => chosenIds.includes(model.id))
@@ -585,7 +635,7 @@ function NeedsStep({
           <span>So Murmela can hear you. macOS asks in step 3.</span>
         </li>
         <li>
-          <strong>Accessibility access</strong>
+          <strong>{permissionName} access</strong>
           <span>So Murmela can paste where your cursor is and notice your dictation key. Also in step 3.</span>
         </li>
       </ul>
@@ -598,6 +648,11 @@ function NeedsStep({
             With several, dictation uses the highest one in this list.
             {freeSpace !== null ? ` ${formatBytes(freeSpace)} free on this Mac.` : ""} You can add or swap engines
             any time in Settings → Engines.
+          </p>
+          <p className="first-run-note">
+            Not sure? Keep the recommended one. On a standard speech test each got about 3 to 4 words in 100
+            wrong; they differ in how long you wait, which languages they know and how big they are. Waits are from
+            an M3 Pro; older Macs take longer.
           </p>
           <div className="first-run-engines" role="group" aria-label="Speech engines to download">
             {offered.map((model) => {
@@ -640,6 +695,9 @@ function NeedsStep({
                     ) : null}
                     <span className="first-run-engine-facts">
                       <span>{formatBytes(model.sizeBytes)} download</span>
+                      {(FIRST_RUN_FACTS[model.id] ?? []).map((fact) => (
+                        <span key={fact}>{fact}</span>
+                      ))}
                     </span>
                     {!roomy ? (
                       <span className="notice-text">Not enough free disk space for this engine as well.</span>
@@ -652,6 +710,15 @@ function NeedsStep({
               );
             })}
           </div>
+          {whisperAvailable && !whisperOffered && !locked ? (
+            <p className="first-run-note">
+              Speak a language these don&apos;t know, such as Hebrew, Catalan or Norwegian?{" "}
+              <button type="button" className="link-button" onClick={() => setOtherLanguage(true)}>
+                Show Whisper Turbo
+              </button>
+              , which knows close to 100 languages.
+            </p>
+          ) : null}
         </>
       ) : null}
     </div>
@@ -805,12 +872,16 @@ function PermissionsStep({
   onRequestMicrophone,
   onOpenMicrophoneSettings,
   onResolveAccessibility,
+  launchAtLogin,
+  onLaunchAtLogin,
 }: {
   readiness: DictationReadiness | null;
   isPollingAccessibility: boolean;
   onRequestMicrophone: () => Promise<void>;
   onOpenMicrophoneSettings: () => Promise<void>;
   onResolveAccessibility: () => Promise<void>;
+  launchAtLogin: boolean;
+  onLaunchAtLogin: () => Promise<void>;
 }) {
   const microphone = readiness?.microphone ?? "granted";
   const accessibilityNeeded = Boolean(readiness?.accessibilityRequired);
@@ -861,6 +932,24 @@ function PermissionsStep({
             ) : null}
           </li>
         ) : null}
+        {/* Off by default (consent first), but offered here: without it Murmela isn't running after a restart,
+            and the dictation key silently does nothing. */}
+        <li className={launchAtLogin ? "is-done" : undefined}>
+          <CheckMark done={launchAtLogin} />
+          <span className="first-run-check-text">
+            <strong>Start with your Mac</strong>
+            <span>
+              {launchAtLogin
+                ? "On. Your dictation key works as soon as you log in."
+                : "Optional. Murmela waits in the menu bar, so your dictation key works right after you log in. You can turn it off in Settings."}
+            </span>
+          </span>
+          {!launchAtLogin ? (
+            <Button variant="secondary" onClick={() => void onLaunchAtLogin()}>
+              Open at login
+            </Button>
+          ) : null}
+        </li>
       </ul>
     </div>
   );
@@ -876,6 +965,7 @@ function TryStep({
   translating,
   translationDownload,
   onOpenShortcutSettings,
+  onUseRightOption,
 }: {
   settings: AppSettings | null;
   readiness: DictationReadiness | null;
@@ -886,6 +976,7 @@ function TryStep({
   translating: boolean;
   translationDownload: ModelDownloadStatus | undefined;
   onOpenShortcutSettings: () => Promise<void>;
+  onUseRightOption: () => Promise<void>;
 }) {
   // Only dictations finished after this step opened count as the test.
   const baseline = useRef({ id: quickStatus?.lastTranscriptId ?? null, text: quickStatus?.lastTranscriptText ?? null });
@@ -893,6 +984,8 @@ function TryStep({
   // The last practice dictation; stays once the status moves on to idle.
   const [heardText, setHeardText] = useState<string | null>(null);
   const box = useRef<HTMLTextAreaElement>(null);
+  const pasteCheck = useRef<number | undefined>(undefined);
+  const [pasteMissed, setPasteMissed] = useState(false);
   const [output, setOutput] = useState<DictationOutputState | null>(null);
   const baselineMode = useRef<OutputMode | null>(null);
   const [switched, setSwitched] = useState(false);
@@ -917,13 +1010,22 @@ function TryStep({
     baseline.current = { id: quickStatus?.lastTranscriptId ?? null, text: quickStatus?.lastTranscriptText ?? null };
     setHeard(true);
     setHeardText(doneText);
-    // The paste lands in this box when Murmela is in front; if it did not
-    // (focus elsewhere, no paste permission), put the words there directly.
-    const field = box.current;
-    if (field && !field.value.includes(doneText)) {
-      field.value = field.value.trim() ? `${field.value.trimEnd()} ${doneText}` : doneText;
-    }
+    setPasteMissed(false);
+    // The paste lands in this box when Murmela is in front. "Inserted" is
+    // reported as soon as ⌘V is sent, so look a moment later. Without paste
+    // permission Murmela only copies, and the words go in directly; a paste
+    // that was sent but did not arrive is said out loud, not covered up: this
+    // step is here to prove that pasting works.
+    const pasted = quickStatus?.state === "inserted";
+    if (pasteCheck.current !== undefined) window.clearTimeout(pasteCheck.current);
+    pasteCheck.current = window.setTimeout(() => {
+      const field = box.current;
+      if (!field || field.value.includes(doneText)) return;
+      if (pasted) setPasteMissed(true);
+      else field.value = field.value.trim() ? `${field.value.trimEnd()} ${doneText}` : doneText;
+    }, 700);
   }, [doneState, doneText, isNew, quickStatus?.lastTranscriptId, quickStatus?.lastTranscriptText]);
+  useEffect(() => () => window.clearTimeout(pasteCheck.current), []);
 
   // The language switch is done once the output language moves away from where it started.
   useEffect(() => {
@@ -1023,6 +1125,15 @@ function TryStep({
           </PracticeItem>
         ) : null}
       </ol>
+      {/* Many desk keyboards (Logitech, mechanical, older Apple ones) have no 🌐 fn key, so the default does nothing. */}
+      {shortcutValue === FN_KEY_SHORTCUT && !heard && !finished ? (
+        <p className="first-run-note">
+          No 🌐 fn key on your keyboard?{" "}
+          <Button variant="ghost" onClick={() => void onUseRightOption()}>
+            Use Right ⌥ instead
+          </Button>
+        </p>
+      ) : null}
       <textarea
         ref={box}
         className="first-run-try"
@@ -1041,6 +1152,11 @@ function TryStep({
                 : "Turning speech into text…"
               : "Waiting for your first words."}
       </p>
+      {finished && pasteMissed ? (
+        <p className="first-run-note" role="status">
+          The words were pasted into whatever had the cursor, not this box. Click into the box, then try again.
+        </p>
+      ) : null}
       <p className="first-run-note">
         {oneKey ? <>For longer dictations, double-tap {key} and talk hands-free; tap it once more to finish. </> : null}
         <kbd className="first-run-kbd">Esc</kbd> cancels a dictation.

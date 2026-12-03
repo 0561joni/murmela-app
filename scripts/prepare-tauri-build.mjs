@@ -37,8 +37,8 @@ for (const directory of cleanupDirs) {
 for (const [script, label] of [
   ["build-translation-worker.mjs", "Translation runtime"],
   ["build-vibevoice-worker.mjs", "VibeVoice worker"],
-  ["build-moss-worker.mjs", "MOSS worker"],
   ["build-fluid-worker.mjs", "Live-pair helper"],
+  ["build-transcribe-worker.mjs", "GPU speech helper"],
   ["generate-third-party-licenses.mjs", "Third-party licence notices"],
 ]) {
   const result = spawnSync(process.execPath, [join("scripts", script)], { stdio: "inherit" });

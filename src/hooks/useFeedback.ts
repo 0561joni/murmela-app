@@ -15,6 +15,8 @@ export interface FeedbackDraft {
   message: string;
   email?: string | null;
   creditName?: string | null;
+  /** The diagnostics report, only when the user chose to include it. */
+  diagnostics?: string | null;
 }
 
 const OPEN_FEEDBACK_EVENT = "murmela:open-feedback";
@@ -38,6 +40,34 @@ let mockStatus: FeedbackStatus = (() => {
 export async function getFeedbackStatus(): Promise<FeedbackStatus> {
   if (!isTauriRuntime()) return mockStatus;
   return invoke<FeedbackStatus>("get_feedback_status");
+}
+
+/** The diagnostics report for feedback (see src-tauri/src/diagnostics.rs), read before it is sent. */
+export async function getFeedbackDiagnostics(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return [
+      "Murmela diagnostics",
+      "",
+      "Murmela 1.4.0 · macOS 27.2 (27C51)",
+      "Mac: Mac15,6 · Apple M3 Pro · 18 GB",
+      "",
+      "Engines",
+      "  Dictation shortcut: Live pair · Nemotron + Parakeet (live-pair)",
+      "  Final text: Cohere installed, on",
+      "",
+      "Microphones",
+      "  MacBook Pro Microphone (system default)",
+      "  Used last: MacBook Pro Microphone",
+      "",
+      "Permissions",
+      "  Microphone: Granted",
+      "  Device Control and Data Access: allowed",
+      "  Secure Input: off",
+      "",
+      "Engine errors since Murmela started: none",
+    ].join("\n");
+  }
+  return invoke<string>("get_feedback_diagnostics");
 }
 
 export async function sendFeedback(draft: FeedbackDraft): Promise<FeedbackStatus> {

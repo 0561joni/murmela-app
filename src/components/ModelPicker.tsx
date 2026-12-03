@@ -318,7 +318,7 @@ function ModelInfoDialog({
           {presentation.requirements ? <p>{presentation.requirements}</p> : null}
           {model.capabilities?.nativeDiarization ? <p>Built-in speaker identification and timestamps · standalone speaker processing is skipped</p> : null}
           {model.capabilities?.contextSupport ? <p>Uses your Murmela vocabulary as model context or hotwords</p> : null}
-          {model.capabilities?.streamingTranscription ? <p>Live shortcut preview · paste once after stopping · five-minute limit</p> : null}
+          {model.capabilities?.streamingTranscription ? <p>Words appear while you speak · five minutes of live text per recording</p> : null}
           {"licenseUrl" in model && model.licenseUrl ? <p><a href={model.licenseUrl} target="_blank" rel="noreferrer">Model licence</a></p> : null}
           {model.capabilities?.languageControl === "automatic_only" ? <p>Automatic language detection and code-switching · the global fixed-language choice is not applied</p> : null}
         </div>

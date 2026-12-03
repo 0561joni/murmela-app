@@ -88,9 +88,16 @@ const initialSettings: AppSettings = {
   saveHistory: true,
   soundsEnabled: true,
   volumeDuckingEnabled: true,
+  removeFillers: true,
+  paragraphBreaks: true,
+  trailingSpace: false,
   fileDiarizationEnabled: false,
   livePairChunkMs: 560,
   livePairKeepLoaded: true,
+  dictationLanguages: [],
+  livePairFinalPass: true,
+  historyRetentionDays: 0,
+  historyRetentionAll: false,
   pasteLastShortcut: "Ctrl+Alt+V",
   seriousMode: false,
   autoUpdateEnabled: true,
@@ -319,6 +326,39 @@ describe("Settings speaker identification", () => {
     expect(screen.queryByRole("button", { name: /^Download Whisper/ })).toBeNull();
   });
 
+  it("points an installed older Qwen to the GPU version, then says it can be deleted", async () => {
+    const oldQwen: DownloadableModel = {
+      ...asrModel,
+      id: "qwen3-asr-1.7b-bf16",
+      engine: "qwen3_asr_c",
+      modelName: "Qwen3-ASR-1.7B",
+      sizeBytes: 4_703_041_355,
+      profile: "accurate",
+      supersededBy: "qwen3-asr-1.7b-q6-k",
+    };
+    const gpuQwen: DownloadableModel = {
+      ...asrModel,
+      id: "qwen3-asr-1.7b-q6-k",
+      engine: "qwen3_asr_gguf",
+      modelName: "Qwen3-ASR-1.7B-Q6_K",
+      sizeBytes: 1_692_554_208,
+      profile: "accurate",
+      installed: false,
+    };
+    apiMocks.listDownloadableModels.mockResolvedValue([oldQwen, gpuQwen]);
+    const { unmount } = render(<Harness onSave={vi.fn()} onReload={vi.fn().mockResolvedValue(undefined)} />);
+    fireEvent.click(screen.getByRole("button", { name: "Engines" }));
+    fireEvent.click(screen.getByRole("button", { name: /Download engines/ }));
+    expect(await screen.findByText(/A faster version is available: Qwen \(1.7 GB download\)/)).toBeTruthy();
+    unmount();
+
+    apiMocks.listDownloadableModels.mockResolvedValue([oldQwen, { ...gpuQwen, installed: true }]);
+    render(<Harness onSave={vi.fn()} onReload={vi.fn().mockResolvedValue(undefined)} />);
+    fireEvent.click(screen.getByRole("button", { name: "Engines" }));
+    fireEvent.click(screen.getByRole("button", { name: /Download engines/ }));
+    expect(await screen.findByText(/delete this copy to free 4.7 GB/)).toBeTruthy();
+  });
+
   it("rescans the models folder and reloads the installed models", async () => {
     const onReload = vi.fn().mockResolvedValue(undefined);
     render(<Harness onSave={vi.fn()} onReload={onReload} />);
@@ -397,6 +437,89 @@ describe("Settings speaker identification", () => {
     await waitFor(() => expect(save).toHaveBeenCalledWith({ languageMode: "fixed", fixedLanguage: "de" }));
     fireEvent.change(select, { target: { value: "auto" } });
     await waitFor(() => expect(save).toHaveBeenCalledWith({ languageMode: "auto", fixedLanguage: null }));
+  });
+
+  it("offers Whisper Turbo only for a language the other engines don't know", async () => {
+    const whisperDownload: DownloadableModel = {
+      ...asrModel,
+      id: "ggml-large-v3-turbo-q5_0-bin",
+      modelName: "ggml-large-v3-turbo-q5_0.bin",
+      sizeBytes: 574_041_195,
+      installed: false,
+    };
+    apiMocks.listDownloadableModels.mockResolvedValue([asrModel, whisperDownload]);
+    const whisper: InstalledModel = {
+      id: "ggml-large-v3-turbo-q5_0-bin",
+      engine: "whisper.cpp",
+      modelName: "ggml-large-v3-turbo-q5_0.bin",
+      variant: "Q5_0",
+      localPath: "/models/ggml-large-v3-turbo-q5_0.bin",
+      sizeBytes: 574_041_195,
+      isDefault: false,
+      profile: "balanced",
+    };
+    const save = vi.fn();
+    const onReload = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = render(<Harness onSave={save} onReload={onReload} />);
+
+    // Not among the engines to download, and not counted.
+    fireEvent.click(screen.getByRole("button", { name: "Engines" }));
+    const engines = screen.getByRole("region", { name: "Engines" });
+    fireEvent.click(await within(engines).findByRole("button", { name: /Download engines/ }));
+    await waitFor(() => expect(engines.querySelector(".downloadable-model-card")).not.toBeNull());
+    expect(within(engines).queryByText("Whisper Turbo Compact")).toBeNull();
+    expect(within(engines).getByText("1 of 1 installed")).toBeTruthy();
+    expect(within(engines).getByText(/Pick it under Dictation → Language you speak/)).toBeTruthy();
+
+    // Picking Hebrew offers it, and nothing is saved before it is installed.
+    fireEvent.click(screen.getByRole("button", { name: "Dictation" }));
+    const select = screen.getByRole("combobox", { name: "Language you speak" }) as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: "he" } });
+    expect(await screen.findByText(/Only Whisper Turbo writes Hebrew/)).toBeTruthy();
+    expect(select.value).toBe("he");
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Download Whisper Turbo Compact" }));
+    await waitFor(() => expect(apiMocks.startModelDownload).toHaveBeenCalledWith(whisper.id));
+
+    // Once it is installed, Hebrew is saved with Whisper for every use.
+    rerender(<Harness onSave={save} onReload={onReload} installedModels={[whisper]} />);
+    await waitFor(() =>
+      expect(save).toHaveBeenCalledWith({
+        languageMode: "fixed",
+        fixedLanguage: "he",
+        shortcutDictationSelectedModelId: whisper.id,
+        shortcutDictationModelProfile: "balanced",
+        quickDictateSelectedModelId: whisper.id,
+        quickDictateModelProfile: "balanced",
+        fileTranscribeSelectedModelId: whisper.id,
+        fileTranscribeModelProfile: "balanced",
+      }),
+    );
+    expect(await screen.findByText(/Hebrew is written by Whisper Turbo/)).toBeTruthy();
+  });
+
+  it("turns off filler removal from Dictation", async () => {
+    const save = vi.fn();
+    render(<Harness onSave={save} onReload={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Dictation" }));
+    const toggle = screen.getByRole("button", { name: "Remove filler words" });
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(toggle);
+    await waitFor(() => expect(save).toHaveBeenCalledWith({ removeFillers: false }));
+  });
+
+  it("switches paragraphs off and the trailing space on from Dictation", async () => {
+    const save = vi.fn();
+    render(<Harness onSave={save} onReload={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Dictation" }));
+    const paragraphs = screen.getByRole("button", { name: "Paragraphs in long dictations" });
+    const space = screen.getByRole("button", { name: "Space after pasted text" });
+    expect(paragraphs.getAttribute("aria-pressed")).toBe("true");
+    expect(space.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(paragraphs);
+    await waitFor(() => expect(save).toHaveBeenCalledWith({ paragraphBreaks: false }));
+    fireEvent.click(space);
+    await waitFor(() => expect(save).toHaveBeenCalledWith({ trailingSpace: true }));
   });
 
   it("turns on Serious mode from Appearance", async () => {
@@ -526,6 +649,112 @@ describe("Settings speaker identification", () => {
     expect(screen.getByRole("button", { name: "Open in Finder" })).toBeTruthy();
   });
 
+  it("asks before deleting Library entries automatically and saves the period", async () => {
+    apiMocks.listDownloadableModels.mockResolvedValue([asrModel]);
+    const onSave = vi.fn();
+    render(<Harness onSave={onSave} onReload={vi.fn().mockResolvedValue(undefined)} />);
+    const period = await screen.findByLabelText("Delete Library entries automatically");
+    expect(screen.queryByRole("button", { name: "Include file and meeting transcripts" })).toBeNull();
+
+    // A shorter period deletes entries now: nothing is saved before a yes.
+    fireEvent.change(period, { target: { value: "30" } });
+    const confirm = screen.getByRole("alertdialog", { name: "Confirm automatic deletion" });
+    expect(within(confirm).getByText("Delete entries older than 30 days?")).toBeTruthy();
+    expect(onSave).not.toHaveBeenCalled();
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(onSave).not.toHaveBeenCalled();
+
+    fireEvent.change(period, { target: { value: "30" } });
+    fireEvent.click(screen.getByRole("button", { name: "Yes, delete automatically" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ historyRetentionDays: 30 }));
+
+    // Files and meetings need their own yes.
+    fireEvent.click(await screen.findByRole("button", { name: "Include file and meeting transcripts" }));
+    expect(screen.getByText("Also delete file and meeting transcripts after 30 days?")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Yes, delete automatically" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ historyRetentionAll: true }));
+
+    // Keeping longer, or never deleting, needs no confirmation.
+    onSave.mockClear();
+    fireEvent.change(period, { target: { value: "90" } });
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ historyRetentionDays: 90 }));
+    fireEvent.change(period, { target: { value: "0" } });
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ historyRetentionDays: 0 }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("offers Cohere inside Live dictation, never as an engine, and saves the final-pass options", async () => {
+    const cohere: DownloadableModel = {
+      ...asrModel,
+      id: "cohere-transcribe-q6-k",
+      engine: "cohere_gguf",
+      modelName: "Cohere Transcribe Q6_K",
+      installed: false,
+    };
+    apiMocks.listDownloadableModels.mockResolvedValue([asrModel, cohere]);
+    const livePair: InstalledModel = {
+      id: "live-pair",
+      engine: "fluidaudio-live-pair",
+      modelName: "Live pair · Nemotron + Parakeet",
+      variant: "CoreML · streaming + final pass",
+      localPath: "/models/live-pair",
+      sizeBytes: 1_854_503_633,
+      isDefault: false,
+      profile: "fast",
+    };
+    const onSave = vi.fn();
+    const { unmount } = render(
+      <Harness
+        onSave={onSave}
+        onReload={vi.fn().mockResolvedValue(undefined)}
+        installedModels={[livePair]}
+        initial={{ shortcutDictationSelectedModelId: "live-pair" }}
+      />,
+    );
+    await screen.findByText("Speaker identification");
+    // The engines list points to it.
+    fireEvent.click(screen.getByRole("button", { name: "Engines" }));
+    expect(screen.getByText(/Cohere makes Live dictation's final text more accurate/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Advanced → Live dictation tuning" }));
+    expect(screen.getByRole("button", { name: "Advanced" }).getAttribute("aria-pressed")).toBe("true");
+    const card = screen.getByRole("article", { name: "Live dictation tuning" });
+    expect(within(card).getByText(/Needs the download below/)).toBeTruthy();
+    fireEvent.click(within(card).getByRole("button", { name: "Download Cohere · Live dictation final text" }));
+    await waitFor(() => expect(apiMocks.startModelDownload).toHaveBeenCalledWith("cohere-transcribe-q6-k"));
+    expect(within(card).queryByRole("button", { name: "More accurate final text" })).toBeNull();
+    unmount();
+
+    apiMocks.listDownloadableModels.mockResolvedValue([asrModel, { ...cohere, installed: true }]);
+    render(
+      <Harness
+        onSave={onSave}
+        onReload={vi.fn().mockResolvedValue(undefined)}
+        installedModels={[livePair]}
+        initial={{ shortcutDictationSelectedModelId: "live-pair", dictationLanguages: ["de"] }}
+      />,
+    );
+    await screen.findByText("Speaker identification");
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    const installedCard = await screen.findByRole("article", { name: "Live dictation tuning" });
+    await within(installedCard).findByRole("button", { name: "More accurate final text" });
+    fireEvent.click(within(installedCard).getByRole("checkbox", { name: "English" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ dictationLanguages: ["de", "en"] }));
+    fireEvent.click(within(installedCard).getByRole("button", { name: "More accurate final text" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ livePairFinalPass: false }));
+
+    // Cohere is never listed among the engines to download.
+    fireEvent.click(screen.getByRole("button", { name: "Engines" }));
+    const downloads = await screen.findByRole("button", { name: /Download engines/ });
+    if (downloads.getAttribute("aria-expanded") !== "true") fireEvent.click(downloads);
+    const engines = screen.getByRole("region", { name: "Engines" });
+    await waitFor(() => expect(engines.querySelector(".downloadable-model-card")).not.toBeNull());
+    expect(within(engines).queryByText("Cohere · Live dictation final text")).toBeNull();
+    expect(within(engines).queryByRole("button", { name: /Cohere/ })).toBeNull();
+    // Nor counted among them.
+    expect(within(engines).getByText("1 of 1 installed")).toBeTruthy();
+  });
+
   it("shows the resident live pair with its memory cost and saves its options", async () => {
     let pushStatus: ((status: unknown) => void) | undefined;
     apiMocks.listenLivePairStatus.mockImplementation(async (listener) => {
@@ -596,12 +825,12 @@ describe("Settings speaker identification", () => {
         profile: "accurate",
       },
       {
-        id: "qwen3-asr-1.7b-bf16",
-        engine: "qwen3_asr_c",
-        modelName: "Qwen3-ASR-1.7B",
-        variant: "1.7B BF16",
-        localPath: "/models/qwen3-asr-1.7b-bf16",
-        sizeBytes: 4_703_041_355,
+        id: "qwen3-asr-1.7b-q6-k",
+        engine: "qwen3_asr_gguf",
+        modelName: "Qwen3-ASR-1.7B-Q6_K",
+        variant: "1.7B Q6_K (GPU)",
+        localPath: "/models/qwen3-asr-1.7b-q6-k/Qwen3-ASR-1.7B-Q6_K.gguf",
+        sizeBytes: 1_692_554_208,
         isDefault: false,
         profile: "accurate",
       },
@@ -636,7 +865,7 @@ describe("Settings speaker identification", () => {
     await screen.findByText("Speaker identification");
 
     fireEvent.click(screen.getByRole("button", { name: "Engines" }));
-    // Nothing chosen yet: the record button shows its own picker.
+    // The record button has its own picker, next to the others.
     expect(screen.getByRole("button", { name: "Record button engine" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Dictation engine" }));
     expect(
@@ -654,14 +883,8 @@ describe("Settings speaker identification", () => {
         quickDictateModelProfile: "accurate",
       }),
     );
-    expect(screen.getByText("Uses the dictation engine")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Record button engine" })).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: /Record button/ }));
     fireEvent.click(screen.getByRole("button", { name: "Record button engine" }));
-    fireEvent.click(
-      within(screen.getByRole("listbox")).getByRole("option", { name: /Qwen.*Recommended/ }),
-    );
+    fireEvent.click(within(screen.getByRole("listbox")).getByRole("option", { name: /^Qwen/ }));
     await waitFor(() =>
       expect(onSave).toHaveBeenCalledWith({
         quickDictateSelectedModelId: installed[1].id,
@@ -681,7 +904,6 @@ describe("Settings speaker identification", () => {
         shortcutDictationModelProfile: "fast",
       }),
     );
-    expect(screen.getByText("Uses Qwen")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "File engine" }));
     fireEvent.click(
@@ -713,7 +935,7 @@ describe("Settings speaker identification", () => {
 
     expect(screen.getByText("Whisper Small")).toBeTruthy();
     expect(screen.queryByText("ggml-small.bin")).toBeNull();
-    expect(screen.getByLabelText("Speed 4 of 5, Accuracy 1.5 of 5")).toBeTruthy();
+    expect(screen.getByLabelText("Speed 5 of 5, Accuracy 1 of 5")).toBeTruthy();
     expect(
       screen.getByRole("button", { name: "Download Whisper Small" }),
     ).toBeTruthy();
@@ -725,6 +947,30 @@ describe("Settings speaker identification", () => {
     const dialog = screen.getByRole("dialog", { name: "Whisper Small" });
     expect(within(dialog).getByText("ggml-small.bin")).toBeTruthy();
     expect(within(dialog).getByText("488 MB")).toBeTruthy();
+  });
+
+  it("starts a second engine download while another one is running", async () => {
+    const mediumModel: DownloadableModel = {
+      ...asrModel, id: "ggml-medium-bin", modelName: "ggml-medium.bin", installed: false,
+    };
+    apiMocks.listDownloadableModels.mockResolvedValue([{ ...asrModel, installed: false }, mediumModel]);
+    render(<Harness onSave={vi.fn()} onReload={vi.fn().mockResolvedValue(undefined)} />);
+    fireEvent.click(screen.getByRole("button", { name: "Engines" }));
+    fireEvent.click(screen.getByRole("button", { name: /Download engines/ }));
+    await screen.findByRole("button", { name: "Download Whisper Small" });
+
+    act(() => {
+      downloadListener?.({ ...status("downloading", 10), modelId: asrModel.id, modelName: asrModel.modelName });
+    });
+    const second = screen.getByRole("button", { name: "Download Whisper Medium" }) as HTMLButtonElement;
+    expect(second.disabled).toBe(false);
+    fireEvent.click(second);
+    await waitFor(() => expect(apiMocks.startModelDownload).toHaveBeenCalledWith("ggml-medium-bin"));
+
+    act(() => {
+      downloadListener?.({ ...status("downloading", 0), modelId: mediumModel.id, modelName: mediumModel.modelName });
+    });
+    expect(screen.getByText("0 of 2 installed · Downloading Whisper Small and Whisper Medium")).toBeTruthy();
   });
 
   it("removes the download button immediately even when the installed-model refresh fails", async () => {

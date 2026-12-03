@@ -155,4 +155,18 @@ describe("App readiness lifecycle", () => {
     );
     expect(screen.queryByRole("dialog", { name: "What Murmela needs" })).toBeNull();
   });
+
+  it("brings back an unfinished setup at its step even when dictation works by now", async () => {
+    window.localStorage.setItem(
+      "murmela:first-run-progress",
+      JSON.stringify({ step: 2, committedId: null, wantsTranslation: false, languages: [], translationModelId: null, downloadIds: [] }),
+    );
+    apiMocks.getDictationReadiness.mockResolvedValue({
+      ...accessMissing,
+      firstRunCompleted: false,
+    });
+    render(<App />);
+    expect(await screen.findByRole("dialog", { name: "Let Murmela listen and type" })).toBeTruthy();
+    window.localStorage.removeItem("murmela:first-run-progress");
+  });
 });

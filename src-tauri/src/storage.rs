@@ -136,6 +136,17 @@ pub(crate) fn ensure_schema(connection: &Connection) -> Result<()> {
         ("quick_translate_my_language", "TEXT NULL"),
         ("quick_translate_last_target", "TEXT NULL"),
         ("quick_translate_save_history", "INTEGER NOT NULL DEFAULT 0"),
+        // Filler removal (plan E1), added in 1.5.x. On by default.
+        ("remove_fillers", "INTEGER NOT NULL DEFAULT 1"),
+        // Paragraphs and trailing space (plan E6, E7).
+        ("paragraph_breaks", "INTEGER NOT NULL DEFAULT 1"),
+        ("trailing_space", "INTEGER NOT NULL DEFAULT 0"),
+        // Plan D7: dictation languages and the Cohere final pass.
+        ("dictation_languages", "TEXT NOT NULL DEFAULT ''"),
+        ("live_pair_final_pass", "INTEGER NOT NULL DEFAULT 1"),
+        // History retention: 0 days keeps everything.
+        ("history_retention_days", "INTEGER NOT NULL DEFAULT 0"),
+        ("history_retention_all", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         add_settings_column(connection, column, definition)?;
     }
@@ -186,6 +197,23 @@ pub fn first_run_completed(state: &AppState) -> Result<bool> {
         [FIRST_RUN_SETUP_KEY],
         |row| row.get::<_, bool>(0),
     )?)
+}
+
+/// A value the app remembers between launches, or None.
+pub fn get_app_value(db_path: &Path, key: &str) -> Result<Option<String>> {
+    let connection = open_connection_by_path(db_path)?;
+    Ok(connection
+        .query_row("SELECT value FROM app_values WHERE key = ?1", [key], |row| row.get(0))
+        .optional()?)
+}
+
+pub fn set_app_value(db_path: &Path, key: &str, value: &str) -> Result<()> {
+    let connection = open_connection_by_path(db_path)?;
+    connection.execute(
+        "INSERT INTO app_values (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
 }
 
 pub fn mark_first_run_completed(state: &AppState) -> Result<()> {
@@ -370,7 +398,29 @@ pub fn update_settings_for_db_path(db_path: &Path, patch: SettingsPatch) -> Resu
         quick_translate_save_history: patch
             .quick_translate_save_history
             .unwrap_or(current.quick_translate_save_history),
+        remove_fillers: patch.remove_fillers.unwrap_or(current.remove_fillers),
+        paragraph_breaks: patch.paragraph_breaks.unwrap_or(current.paragraph_breaks),
+        trailing_space: patch.trailing_space.unwrap_or(current.trailing_space),
+        dictation_languages: patch
+            .dictation_languages
+            .map(|languages| {
+                let mut kept: Vec<String> = Vec::new();
+                for code in languages {
+                    let code = code.trim().to_ascii_lowercase();
+                    if !code.is_empty() && code.len() <= 8 && !kept.contains(&code) {
+                        kept.push(code);
+                    }
+                }
+                kept
+            })
+            .unwrap_or(current.dictation_languages),
+        live_pair_final_pass: patch.live_pair_final_pass.unwrap_or(current.live_pair_final_pass),
+        history_retention_days: patch.history_retention_days.unwrap_or(current.history_retention_days),
+        history_retention_all: patch.history_retention_all.unwrap_or(current.history_retention_all),
     };
+    if !crate::settings::HISTORY_RETENTION_DAYS.contains(&next.history_retention_days) {
+        bail!("Choose how long to keep the Library: never delete, 1, 7, 30, 90 or 365 days.");
+    }
     if !crate::settings::LIVE_PAIR_CHUNKS_MS.contains(&next.live_pair_chunk_ms) {
         bail!("Choose a live preview chunk of 560 or 1120 ms.");
     }
@@ -425,7 +475,7 @@ pub fn update_settings_for_db_path(db_path: &Path, patch: SettingsPatch) -> Resu
         ],
     )?;
     connection.execute(
-        "UPDATE settings SET quick_translate_enabled = ?1, quick_translate_shortcut = ?2, quick_translate_display = ?3, quick_translate_ignored_apps = ?4, quick_translate_my_language = ?5, quick_translate_last_target = ?6, quick_translate_save_history = ?7 WHERE id = 1",
+        "UPDATE settings SET quick_translate_enabled = ?1, quick_translate_shortcut = ?2, quick_translate_display = ?3, quick_translate_ignored_apps = ?4, quick_translate_my_language = ?5, quick_translate_last_target = ?6, quick_translate_save_history = ?7, remove_fillers = ?8, paragraph_breaks = ?9, trailing_space = ?10, dictation_languages = ?11, live_pair_final_pass = ?12, history_retention_days = ?13, history_retention_all = ?14 WHERE id = 1",
         params![
             next.quick_translate_enabled,
             next.quick_translate_shortcut,
@@ -437,6 +487,13 @@ pub fn update_settings_for_db_path(db_path: &Path, patch: SettingsPatch) -> Resu
             next.quick_translate_my_language,
             next.quick_translate_last_target,
             next.quick_translate_save_history,
+            next.remove_fillers,
+            next.paragraph_breaks,
+            next.trailing_space,
+            next.dictation_languages.join(","),
+            next.live_pair_final_pass,
+            next.history_retention_days,
+            next.history_retention_all,
         ],
     )?;
     get_settings_from_db_path(db_path)
@@ -765,7 +822,7 @@ pub(crate) fn clear_deleted_from_log(connection: &Connection) {
 
 fn query_settings(connection: &Connection) -> Result<AppSettings> {
     let settings = connection.query_row(
-        "SELECT default_mode, shortcut, shortcut_mode, language_mode, fixed_language, preferred_input_device, insert_behavior, launch_at_login_enabled, metal_enabled, shortcut_dictation_model_profile, shortcut_dictation_selected_model_id, quick_dictate_model_profile, quick_dictate_selected_model_id, file_transcribe_model_profile, file_transcribe_selected_model_id, save_history, sounds_enabled, volume_ducking_enabled, file_diarization_enabled, appearance, motion_preference, translation_enabled, translation_cycle_shortcut, translation_model_id, live_pair_chunk_ms, live_pair_keep_loaded, paste_last_shortcut, serious_mode, auto_update_enabled, translation_cycle_languages, quick_translate_enabled, quick_translate_shortcut, quick_translate_display, quick_translate_ignored_apps, quick_translate_my_language, quick_translate_last_target, quick_translate_save_history FROM settings WHERE id = 1",
+        "SELECT default_mode, shortcut, shortcut_mode, language_mode, fixed_language, preferred_input_device, insert_behavior, launch_at_login_enabled, metal_enabled, shortcut_dictation_model_profile, shortcut_dictation_selected_model_id, quick_dictate_model_profile, quick_dictate_selected_model_id, file_transcribe_model_profile, file_transcribe_selected_model_id, save_history, sounds_enabled, volume_ducking_enabled, file_diarization_enabled, appearance, motion_preference, translation_enabled, translation_cycle_shortcut, translation_model_id, live_pair_chunk_ms, live_pair_keep_loaded, paste_last_shortcut, serious_mode, auto_update_enabled, translation_cycle_languages, quick_translate_enabled, quick_translate_shortcut, quick_translate_display, quick_translate_ignored_apps, quick_translate_my_language, quick_translate_last_target, quick_translate_save_history, remove_fillers, paragraph_breaks, trailing_space, dictation_languages, live_pair_final_pass, history_retention_days, history_retention_all FROM settings WHERE id = 1",
         [],
         map_settings_row,
     )?;
@@ -1239,6 +1296,19 @@ fn map_settings_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AppSettings> {
         quick_translate_my_language: row.get("quick_translate_my_language")?,
         quick_translate_last_target: row.get("quick_translate_last_target")?,
         quick_translate_save_history: row.get("quick_translate_save_history")?,
+        remove_fillers: row.get("remove_fillers")?,
+        paragraph_breaks: row.get("paragraph_breaks")?,
+        trailing_space: row.get("trailing_space")?,
+        dictation_languages: row
+            .get::<_, String>("dictation_languages")?
+            .split(',')
+            .map(str::trim)
+            .filter(|code| !code.is_empty())
+            .map(String::from)
+            .collect(),
+        live_pair_final_pass: row.get("live_pair_final_pass")?,
+        history_retention_days: row.get("history_retention_days")?,
+        history_retention_all: row.get("history_retention_all")?,
     })
 }
 
@@ -1289,8 +1359,9 @@ fn default_model_for(models: &[InstalledModel], context: ModelUseContext) -> Opt
         ModelUseContext::FileTranscription => (
             &[
                 crate::model_metadata::VIBEVOICE_MODEL_NAME,
+                crate::qwen_asr::QWEN_GGUF_MODEL_NAME,
                 crate::qwen_asr::QWEN_MODEL_NAME,
-                crate::model_metadata::MOSS_MODEL_NAME,
+                crate::model_metadata::MOSS_GGUF_MODEL_NAME,
                 "ggml-large-v3-turbo-q5_0.bin",
                 "ggml-large-v3-turbo.bin",
             ],
@@ -1541,6 +1612,18 @@ pub(crate) fn initialize_database_for_tests(connection: &Connection) -> Result<(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn app_values_are_remembered_and_replaced() {
+        let path = std::env::temp_dir().join(format!("murmela-values-{}.sqlite", uuid::Uuid::new_v4()));
+        initialize_database(&path).unwrap();
+        assert_eq!(get_app_value(&path, "last_input_device").unwrap(), None);
+        set_app_value(&path, "last_input_device", "MacBook Pro Microphone").unwrap();
+        set_app_value(&path, "last_input_device", "AirPods Pro").unwrap();
+        assert_eq!(get_app_value(&path, "last_input_device").unwrap().as_deref(), Some("AirPods Pro"));
+        let _ = std::fs::remove_file(&path);
+    }
+
     use super::*;
 
     #[test]
@@ -1641,6 +1724,41 @@ mod tests {
 
         clear_deleted_from_log(&first);
         drop(first);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn filler_removal_is_on_in_old_databases_and_can_be_turned_off() {
+        let path = std::env::temp_dir().join(format!("murmela-fillers-{}.sqlite", Uuid::new_v4()));
+        let connection = open_connection_by_path(&path).unwrap();
+        ensure_schema(&connection).unwrap();
+        seed_default_settings(&connection).unwrap();
+        // A database from before E1 has no remove_fillers column.
+        connection
+            .execute_batch(
+                "ALTER TABLE settings DROP COLUMN remove_fillers; \
+                 ALTER TABLE settings DROP COLUMN paragraph_breaks; \
+                 ALTER TABLE settings DROP COLUMN trailing_space;",
+            )
+            .unwrap();
+        ensure_schema(&connection).unwrap();
+        let migrated = get_settings_from_db_path(&path).unwrap();
+        assert!(migrated.remove_fillers, "on by default (decision 1)");
+        assert!(migrated.paragraph_breaks, "paragraphs on by default (E6)");
+        assert!(!migrated.trailing_space, "no trailing space by default (E7)");
+        let updated = update_settings_for_db_path(
+            &path,
+            SettingsPatch {
+                remove_fillers: Some(false),
+                ..SettingsPatch::default()
+            },
+        )
+        .unwrap();
+        assert!(!updated.remove_fillers);
+        assert!(!get_settings_from_db_path(&path).unwrap().remove_fillers);
+        drop(connection);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
@@ -1800,7 +1918,10 @@ mod tests {
         assert!(live.capabilities.streaming_transcription);
         assert_eq!(
             live.capabilities.supported_contexts,
-            [crate::model_metadata::ModelUseContext::ShortcutDictation]
+            [
+                crate::model_metadata::ModelUseContext::ShortcutDictation,
+                crate::model_metadata::ModelUseContext::QuickDictate,
+            ]
         );
         fs::remove_file(path).unwrap();
     }
@@ -2082,7 +2203,11 @@ mod tests {
             settings.shortcut_dictation_selected_model_id.as_deref(),
             Some(crate::live_pair::MODEL_ID)
         );
-        assert_eq!(settings.quick_dictate_selected_model_id, None);
+        // The record button follows its recording live, like the shortcut.
+        assert_eq!(
+            settings.quick_dictate_selected_model_id.as_deref(),
+            Some(crate::live_pair::MODEL_ID)
+        );
         assert_eq!(settings.file_transcribe_selected_model_id, None);
         let _ = fs::remove_file(path);
     }
@@ -2093,7 +2218,7 @@ mod tests {
         update_settings_for_db_path(
             &path,
             SettingsPatch {
-                quick_dictate_selected_model_id: Some(Some(crate::live_pair::MODEL_ID.into())),
+                file_transcribe_selected_model_id: Some(Some(crate::live_pair::MODEL_ID.into())),
                 ..Default::default()
             },
         )
@@ -2115,13 +2240,13 @@ mod tests {
         assert!(!selection_usable(
             &models,
             Some(crate::live_pair::MODEL_ID),
-            ModelUseContext::QuickDictate
+            ModelUseContext::FileTranscription
         ));
         apply_preferred_model_defaults_for_db_path(&path, &models).unwrap();
         assert_eq!(
             get_settings_from_db_path(&path)
                 .unwrap()
-                .quick_dictate_selected_model_id
+                .file_transcribe_selected_model_id
                 .as_deref(),
             Some(crate::qwen_asr::QWEN_MODEL_ID)
         );
@@ -2152,7 +2277,17 @@ mod tests {
                 .map(|model| model.id),
             Some(live.id.clone())
         );
-        assert!(default_model_for(&[live], ModelUseContext::QuickDictate).is_none());
+        // The record button too: a batch engine first, Live dictation when it is the only one.
+        assert_eq!(
+            default_model_for(&[live.clone(), qwen.clone()], ModelUseContext::QuickDictate)
+                .map(|model| model.id),
+            Some(qwen.id.clone())
+        );
+        assert_eq!(
+            default_model_for(&[live.clone()], ModelUseContext::QuickDictate).map(|model| model.id),
+            Some(live.id.clone())
+        );
+        assert!(default_model_for(&[live], ModelUseContext::FileTranscription).is_none());
     }
 
 }

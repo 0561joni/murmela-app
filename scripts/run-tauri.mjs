@@ -28,7 +28,7 @@ function run(command, commandArgs) {
 if (args[0] === "dev") {
   run(process.execPath, [join(rootDir, "scripts", "build-translation-worker.mjs")]);
   run(process.execPath, [join(rootDir, "scripts", "build-vibevoice-worker.mjs")]);
-  run(process.execPath, [join(rootDir, "scripts", "build-moss-worker.mjs")]);
+  run(process.execPath, [join(rootDir, "scripts", "build-transcribe-worker.mjs")]);
 }
 
 run(tauriBinary, args);

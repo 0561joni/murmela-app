@@ -9,7 +9,7 @@ texts of all Rust and JavaScript libraries compiled into the app are collected i
 ## Live pair: FluidAudio, Nemotron 3.5 ASR and Parakeet v3
 
 The live-pair helper (`murmela-fluid-worker`) statically links FluidAudio
-(Apache-2.0) at `0b1f46289fe27d95b5e66ad8be46e64f5ee02ae7` (v0.17.5), built
+(Apache-2.0) at `84f3724aa6fd7b53cb90360270acdf0276665fb4` (v0.18.5), built
 without its optional NemoTextProcessing binary. The license is bundled at
 `workers/fluid/FluidAudio-LICENSE` in the app's resources.
 Upstream: https://github.com/FluidInference/FluidAudio
@@ -80,6 +80,27 @@ The model is downloaded separately from the pinned Hugging Face revision
 `b188e100bd85038c06d2812d24a39776eba774ca` and is licensed under Apache-2.0
 (`licenses/Apache-2.0.txt`). Model: Qwen team, Alibaba Cloud.
 
+The GPU build, `Qwen3-ASR-1.7B-Q6_K.gguf`, is downloaded separately from
+`handy-computer/Qwen3-ASR-1.7B-gguf` at the pinned revision
+`0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f`, also under Apache-2.0. Its NOTICE
+states that handy-computer converted `Qwen/Qwen3-ASR-1.7B` (commit `7278e1e`)
+to GGUF for transcribe.cpp and stored the weights at reduced precision; the
+weights were not retrained or fine-tuned.
+
+## transcribe.cpp
+
+The GPU speech helper (`workers/transcribe/murmela-transcribe-worker`) statically
+links transcribe.cpp 0.5.2 (crates `transcribe-cpp` and `transcribe-cpp-sys`),
+which bundles ggml, miniz and the Silero VAD port. It runs Whisper, the GGUF
+Qwen3-ASR, MOSS Transcribe-Diarize, Cohere Transcribe and Silero VAD, in a separate process so that a GPU crash cannot take
+Murmela with it.
+
+License: MIT (`licenses/transcribe.cpp-MIT.txt`); the vendored components and
+their licences are listed in `licenses/transcribe.cpp-THIRD-PARTY.md`. The Rust
+crates the helper is built from appear in `licenses/THIRD-PARTY-LIBRARIES.txt`.
+
+Upstream: https://github.com/handy-computer/transcribe.cpp (tag v0.5.2)
+
 ## sherpa-onnx
 
 The offline speaker-diarization runtime is pinned to sherpa-onnx 1.13.5 and
@@ -116,28 +137,24 @@ apply.
 The reviewed artifact manifest is
 `src-tauri/model-manifests/sherpa-diarization-pyannote3-eres2net-voxceleb-v2.json`.
 
-## MOSS Transcribe-Diarize and moss-transcribe.cpp
+## Cohere Transcribe
 
-MOSS Transcribe-Diarize 0.9B F16 weights are downloaded separately from the
-pinned `mudler/moss-transcribe.cpp-gguf` revision
-`54e4bbd17da3f84adf1c1bcf7791b9b9266f741e`. The weights retain the upstream
-Apache-2.0 license (`licenses/Apache-2.0.txt`). Model: OpenMOSS / MOSI.AI.
+The optional final pass for Live dictation, `cohere-transcribe-03-2026-Q6_K.gguf`,
+is downloaded separately from `handy-computer/cohere-transcribe-03-2026-gguf` at
+the pinned revision `7353b6040bdc1be9e5a3823d99d5fe12afe88264`, under Apache-2.0
+(`licenses/Apache-2.0.txt`). Model: Cohere Labs,
+https://huggingface.co/CohereLabs/cohere-transcribe-03-2026. Its NOTICE states
+that handy-computer converted the model (commit `76b8b23`) to GGUF for
+transcribe.cpp and stored the weights at reduced precision; the weights were
+not retrained or fine-tuned. It runs in the transcribe.cpp helper (see above).
 
-Murmela builds the native `moss-transcribe.cpp` runtime as an isolated worker at
-commit `190a569c13b4b247450f2fb3b2a431244e84833e`. The port is MIT-licensed
-(`licenses/moss-transcribe.cpp-MIT.txt`). Murmela's
-local patch exposes the existing model prompt so vocabulary can be appended as
-hotwords without linking the worker's ggml symbols into the app.
+## MOSS Transcribe-Diarize
 
-Upstream: https://github.com/localai-org/moss-transcribe.cpp
-
-The worker's adapter is frozen with PyInstaller and, like the VibeVoice worker, bundles CPython 3.12.12
-(PSF License, `licenses/Python-PSF.txt`) with OpenSSL 3.6.0 (Apache-2.0,
-`licenses/Apache-2.0.txt`), liblzma from XZ Utils 5.8.1 (0BSD,
-`licenses/liblzma-0BSD.txt`) and libmpdec 4.0.1 (BSD-2-Clause,
-`licenses/mpdecimal-BSD-2-Clause.txt`). The PyInstaller bootloader is distributed
-under the GPL with PyInstaller's exception that permits bundling it with any program.
-
+MOSS Transcribe-Diarize 0.9B Q8_0 weights are downloaded separately from the
+pinned `handy-computer/moss-transcribe-diarize-gguf` revision
+`5780e665a3eb60694e0402ed25b6775ee587681b`, converted for transcribe.cpp. The
+weights retain the upstream Apache-2.0 license (`licenses/Apache-2.0.txt`).
+Model: OpenMOSS / MOSI.AI. They run in the transcribe.cpp helper (see above).
 
 ## VibeVoice-ASR, MLX, and mlx-audio
 
@@ -156,14 +173,22 @@ the tokenizer files (`tokenizer.json`, `tokenizer_config.json`, `vocab.json`,
 do not include; they are Apache-2.0 licensed (`licenses/Apache-2.0.txt`). The licence texts of
 all Python packages in the worker are in `licenses/THIRD-PARTY-LIBRARIES.txt`.
 
+The worker is frozen with PyInstaller and bundles CPython 3.12.12
+(PSF License, `licenses/Python-PSF.txt`) with OpenSSL 3.6.0 (Apache-2.0,
+`licenses/Apache-2.0.txt`), liblzma from XZ Utils 5.8.1 (0BSD,
+`licenses/liblzma-0BSD.txt`) and libmpdec 4.0.1 (BSD-2-Clause,
+`licenses/mpdecimal-BSD-2-Clause.txt`). The PyInstaller bootloader is distributed
+under the GPL with PyInstaller's exception that permits bundling it with any program.
+
 Upstreams: https://github.com/ml-explore/mlx and https://github.com/Blaizzy/mlx-audio
 
 ## Whisper and whisper.cpp
 
-Whisper speech recognition is compiled into Murmela as whisper.cpp and ggml through
-`whisper-rs` (MIT, `licenses/whisper.cpp-MIT.txt`). The Whisper model weights by
-OpenAI are MIT-licensed (`licenses/OpenAI-Whisper-MIT.txt`) and are downloaded
-separately in ggml format from `ggerganov/whisper.cpp`.
+Whisper speech recognition runs in the transcribe.cpp helper (see above). The
+Whisper model weights by OpenAI are MIT-licensed (`licenses/OpenAI-Whisper-MIT.txt`)
+and are downloaded separately in whisper.cpp's ggml format from
+`ggerganov/whisper.cpp`, whose conversion is MIT-licensed
+(`licenses/whisper.cpp-MIT.txt`).
 
 Upstream: https://github.com/ggml-org/whisper.cpp and https://github.com/openai/whisper
 
@@ -171,7 +196,7 @@ Upstream: https://github.com/ggml-org/whisper.cpp and https://github.com/openai/
 
 Long recordings are split at pauses found by Silero VAD v6.2.0 (MIT,
 `licenses/Silero-VAD-MIT.txt`), downloaded separately in ggml format from
-`ggml-org/whisper-vad`.
+`ggml-org/whisper-vad` and run by the transcribe.cpp helper.
 
 Upstream: https://github.com/snakers4/silero-vad
 

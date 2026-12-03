@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { usePermissionName } from "./hooks/usePermissionName";
 import { AppIcon } from "./components/IconButton";
 import { AlternativesMenu, type AlternativesState } from "./components/AlternativesMenu";
 import { useLicense, isProRequiredError } from "./hooks/useLicense";
@@ -94,6 +95,7 @@ function newId() {
  * keeps its selection.
  */
 export function QuickTranslateApp() {
+  const permissionName = usePermissionName();
   const [request, setRequest] = useState<QuickTranslateRequest | null>(null);
   const [target, setTarget] = useState("en");
   const [run, setRun] = useState<Run | null>(null);
@@ -568,7 +570,7 @@ export function QuickTranslateApp() {
           <p><strong>One step before Replace</strong></p>
           <p>
             To put the translation in place of your selection, Murmela presses ⌘V for you. macOS calls this permission
-            Accessibility. Murmela doesn't read your screen or what you type.
+            {permissionName}. Murmela doesn't read your screen or what you type.
           </p>
           <div className="quick-actions">
             <button type="button" className="quick-button" onClick={() => void copy()} disabled={!ready}>

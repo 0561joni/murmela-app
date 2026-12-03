@@ -360,6 +360,39 @@ impl DesktopShellController {
         drop(current);
         self.dispatch_overlay(payload)
     }
+    /// Removes `text` set with `set_listening_notice`, unless another notice
+    /// replaced it in the meantime.
+    pub fn clear_listening_notice_if(&self, session_id: &str, text: &str) -> Result<()> {
+        let showing = self
+            .overlay_payload
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Overlay unavailable"))?
+            .status_text
+            .as_deref()
+            == Some(text);
+        if showing {
+            self.clear_listening_notice(session_id)?;
+        }
+        Ok(())
+    }
+    /// Removes a notice set with `set_listening_notice`.
+    pub fn clear_listening_notice(&self, session_id: &str) -> Result<()> {
+        let mut current = self
+            .overlay_payload
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Overlay unavailable"))?;
+        if current.session_id.as_deref() != Some(session_id)
+            || current.phase != OverlayPhase::Listening
+            || current.status_text.is_none()
+        {
+            return Ok(());
+        }
+        current.status_text = None;
+        current.revision = current.revision.wrapping_add(1);
+        let payload = current.clone();
+        drop(current);
+        self.dispatch_overlay(payload)
+    }
     pub fn update_level(&self, session_id: &str, audio_level: f32) -> Result<()> {
         let mut current = self
             .overlay_payload
@@ -405,6 +438,26 @@ impl DesktopShellController {
         let payload = current.clone();
         drop(current);
         self.dispatch_overlay(payload)
+    }
+    /// The record button's live text ended early (five minutes, or a helper
+    /// failure) while the recording goes on: the pill and the Dictate screen
+    /// go back to plain listening, and the file engine transcribes at stop.
+    pub fn drop_stream(&self, session_id: &str) {
+        let Ok(mut current) = self.overlay_payload.lock() else {
+            return;
+        };
+        if current.session_id.as_deref() != Some(session_id) {
+            return;
+        }
+        current.streaming_state = None;
+        current.live_text.clear();
+        current.tentative_text.clear();
+        current.duration_limit_reached = false;
+        current.lag_ms = 0;
+        current.revision = current.revision.wrapping_add(1);
+        let payload = current.clone();
+        drop(current);
+        let _ = self.dispatch_overlay(payload);
     }
     pub fn stream_duration_limit(&self, session_id: &str) {
         if let Ok(mut current) = self.overlay_payload.lock() {
@@ -605,10 +658,68 @@ fn ensure_overlay_window(app: &AppHandle) -> Result<()> {
             .skip_taskbar(true)
             .focused(false)
             .focusable(false)
+            .visible_on_all_workspaces(true)
             .build()?;
     window.set_ignore_cursor_events(true)?;
     position_overlay_window(&window)?;
+    let panel = window.clone();
+    app.run_on_main_thread(move || {
+        if let Err(error) = overlay_panel::make_panel(&panel) {
+            eprintln!("[overlay] panel setup failed: {error:#}");
+        }
+    })?;
     Ok(())
+}
+
+/// The pill must show over full-screen apps too. macOS only lets a
+/// non-activating panel join another app's full-screen Space, so the window
+/// becomes one (the same swap the quick-translate panel uses). The pill is
+/// created once and only ever hidden: a class-swapped window must not be
+/// destroyed while the app runs.
+mod overlay_panel {
+    use std::sync::LazyLock;
+
+    use anyhow::{bail, Result};
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder};
+    use tauri::WebviewWindow;
+
+    const NONACTIVATING_PANEL: usize = 1 << 7;
+    /// Above normal and floating windows, like the menu bar's own extras.
+    const STATUS_WINDOW_LEVEL: isize = 25;
+    /// canJoinAllSpaces | stationary | ignoresCycle | fullScreenAuxiliary.
+    const COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8);
+
+    fn panel_class() -> &'static AnyClass {
+        static CLASS: LazyLock<&'static AnyClass> = LazyLock::new(|| {
+            let superclass = AnyClass::get(c"NSPanel").expect("AppKit provides NSPanel");
+            ClassBuilder::new(c"MurmelaOverlayPanel", superclass)
+                .expect("the overlay panel class is registered once")
+                .register()
+        });
+        *CLASS
+    }
+
+    /// Main thread only.
+    pub(super) fn make_panel(window: &WebviewWindow) -> Result<()> {
+        let ns_window = window.ns_window()? as *mut AnyObject;
+        if ns_window.is_null() {
+            bail!("the overlay has no NSWindow");
+        }
+        // SAFETY: on the main thread; NSPanel is an NSWindow subclass that
+        // adds no state the window lacks, as in quick_translate::macos.
+        unsafe {
+            objc2::ffi::object_setClass(ns_window, panel_class());
+            let window = &*ns_window;
+            let mask: usize = msg_send![window, styleMask];
+            let _: () = msg_send![window, setStyleMask: mask | NONACTIVATING_PANEL];
+            let _: () = msg_send![window, setFloatingPanel: Bool::YES];
+            let _: () = msg_send![window, setHidesOnDeactivate: Bool::NO];
+            let _: () = msg_send![window, setLevel: STATUS_WINDOW_LEVEL];
+            let _: () = msg_send![window, setCollectionBehavior: COLLECTION_BEHAVIOR];
+        }
+        Ok(())
+    }
 }
 
 /// Bottom centre of the usable area (above the Dock) of the screen with the pointer.
@@ -630,7 +741,13 @@ fn position_overlay_window(window: &tauri::WebviewWindow) -> Result<()> {
         (area.size.width, area.size.height),
         scale,
     );
-    window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)))?;
+    // Logical points: a physical position would be converted with the scale
+    // of the monitor the pill is on now, which misplaces it when it moves to
+    // a screen with a different scale.
+    window.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(
+        x as f64 / scale,
+        y as f64 / scale,
+    )))?;
     Ok(())
 }
 

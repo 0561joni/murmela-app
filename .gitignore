@@ -16,11 +16,11 @@ src-tauri/bundle/translation/*
 
 src-tauri/bundle/vibevoice/*
 !src-tauri/bundle/vibevoice/.gitkeep
-src-tauri/bundle/moss/*
-!src-tauri/bundle/moss/.gitkeep
 
 src-tauri/bundle/fluid/*
 !src-tauri/bundle/fluid/.gitkeep
+src-tauri/bundle/transcribe/*
+!src-tauri/bundle/transcribe/.gitkeep
 
 # Private / local-only data (never publish)
 _private/

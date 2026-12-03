@@ -1,7 +1,7 @@
 {
   "name": "murmela",
   "private": true,
-  "version": "1.3.3",
+  "version": "1.4.0",
   "license": "GPL-3.0-only",
   "type": "module",
   "engines": {
@@ -21,7 +21,6 @@
     "release:mac": "node scripts/release-macos.mjs",
     "build:translation": "node scripts/build-translation-worker.mjs",
     "build:vibevoice": "node scripts/build-vibevoice-worker.mjs",
-    "build:moss": "node scripts/build-moss-worker.mjs",
     "licenses": "node scripts/generate-third-party-licenses.mjs",
     "build:fluid": "node scripts/build-fluid-worker.mjs"
   },

@@ -96,7 +96,13 @@ impl AppState {
         let pressure_pair = live_pair.clone();
         let live_pair_pressure = Arc::new(crate::memory_pressure::MemoryPressureWatch::with_handler(
             0x1 | 0x2 | 0x4,
-            move |level| pressure_pair.memory_pressure(level),
+            move |level| {
+                pressure_pair.memory_pressure(level);
+                // Warning or critical: the Cohere final pass (about 2 GB) goes too (plan D7).
+                if level & (0x2 | 0x4) != 0 {
+                    crate::final_pass::release();
+                }
+            },
         ));
         let dictation_controller = QuickDictationController::new(
             app.clone(),
@@ -169,6 +175,11 @@ impl AppState {
                 }
             });
         }
+        crate::history_retention::spawn_sweeper(
+            state.db_path.clone(),
+            state.meetings.meetings_dir().to_path_buf(),
+            state.dictation_controller.clone(),
+        );
         storage::sync_installed_models(&state, &engine_models)?;
         storage::apply_preferred_model_defaults(&state, &engine_models)?;
         vocabulary::seed_builtin_terms(&state)?;

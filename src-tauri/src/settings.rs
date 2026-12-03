@@ -144,7 +144,36 @@ pub struct AppSettings {
     /// would crowd it).
     #[serde(default)]
     pub quick_translate_save_history: bool,
+    /// Remove filler words (äh, um, euh …) and long stutters from dictations
+    /// (plan E1; on by default). File transcripts stay verbatim.
+    #[serde(default = "default_true")]
+    pub remove_fillers: bool,
+    /// New paragraphs in dictations over 30 s (plan E6; on by default).
+    #[serde(default = "default_true")]
+    pub paragraph_breaks: bool,
+    /// A space after pasted dictations (plan E7; off by default).
+    #[serde(default)]
+    pub trailing_space: bool,
+    /// Languages the user dictates in (ISO codes); empty follows macOS's
+    /// preferred languages (plan D7).
+    #[serde(default)]
+    pub dictation_languages: Vec<String>,
+    /// Re-decode Live dictation with Cohere Transcribe when it is installed
+    /// (plan D7; on by default).
+    #[serde(default = "default_true")]
+    pub live_pair_final_pass: bool,
+    /// Saved dictations and translations are deleted after this many days;
+    /// 0 keeps them (the default).
+    #[serde(default)]
+    pub history_retention_days: i64,
+    /// Retention also covers file and meeting transcripts (off by default).
+    #[serde(default)]
+    pub history_retention_all: bool,
 }
+
+/// The choices for `history_retention_days`: never, a day, a week, a month,
+/// three months, a year.
+pub const HISTORY_RETENTION_DAYS: [i64; 6] = [0, 1, 7, 30, 90, 365];
 
 /// Control-Option-V: paste the last dictation again.
 pub const DEFAULT_PASTE_LAST_SHORTCUT: &str = "Ctrl+Alt+V";
@@ -209,4 +238,11 @@ pub struct SettingsPatch {
     pub quick_translate_my_language: Option<Option<String>>,
     pub quick_translate_last_target: Option<Option<String>>,
     pub quick_translate_save_history: Option<bool>,
+    pub remove_fillers: Option<bool>,
+    pub paragraph_breaks: Option<bool>,
+    pub trailing_space: Option<bool>,
+    pub dictation_languages: Option<Vec<String>>,
+    pub live_pair_final_pass: Option<bool>,
+    pub history_retention_days: Option<i64>,
+    pub history_retention_all: Option<bool>,
 }

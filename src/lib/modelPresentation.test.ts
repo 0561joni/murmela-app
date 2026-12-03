@@ -10,14 +10,17 @@ import {
 } from "./modelPresentation";
 
 const MODEL_CASES = [
-  ["moss-transcribe-diarize-0.9b-f16", "MOSS Transcribe + Diarize 0.9B F16", "MOSS with speakers", 1, 4],
-  ["vibevoice-asr-8bit-mlx", "VibeVoice-ASR 8-bit MLX", "VibeVoice · Experimental", 1.5, 5],
-  ["qwen3-asr-1.7b-bf16", "Qwen3-ASR-1.7B", "Qwen", 2.5, 4],
+  ["moss-transcribe-diarize-q8-0", "MOSS-Transcribe-Diarize Q8_0", "MOSS with speakers", 3, 3.5],
+  ["moss-transcribe-diarize-0.9b-f16", "MOSS Transcribe + Diarize 0.9B F16", "MOSS · older CPU version", 1, 3.5],
+  ["vibevoice-asr-8bit-mlx", "VibeVoice-ASR 8-bit MLX", "VibeVoice · Experimental", 1, 5],
+  ["qwen3-asr-1.7b-q6-k", "Qwen3-ASR-1.7B-Q6_K", "Qwen", 3.5, 3],
+  ["qwen3-asr-1.7b-bf16", "Qwen3-ASR-1.7B", "Qwen · older CPU version", 2, 3],
   ["live-pair", "Live pair · Nemotron + Parakeet", "Live dictation", 5, 4],
-  ["ggml-large-v3-turbo-q5_0-bin", "ggml-large-v3-turbo-q5_0.bin", "Whisper Turbo Compact", 2.5, 1.5],
-  ["ggml-large-v3-turbo-bin", "ggml-large-v3-turbo.bin", "Whisper Turbo", 2.5, 2],
-  ["ggml-medium-bin", "ggml-medium.bin", "Whisper Medium", 3, 1],
-  ["ggml-small-bin", "ggml-small.bin", "Whisper Small", 4, 1.5],
+  ["cohere-transcribe-q6-k", "Cohere Transcribe Q6_K", "Cohere · Live dictation final text", 4, 4.5],
+  ["ggml-large-v3-turbo-q5_0-bin", "ggml-large-v3-turbo-q5_0.bin", "Whisper Turbo Compact", 3.5, 1],
+  ["ggml-large-v3-turbo-bin", "ggml-large-v3-turbo.bin", "Whisper Turbo", 3.5, 2],
+  ["ggml-medium-bin", "ggml-medium.bin", "Whisper Medium", 4, 1],
+  ["ggml-small-bin", "ggml-small.bin", "Whisper Small", 5, 1],
 ] as const;
 
 function installedModel(id: string, modelName: string): InstalledModel {
@@ -45,15 +48,18 @@ describe("model presentation", () => {
   });
 
   it("uses the requested recommendation contexts", () => {
-    const qwen = getModelPresentation(installedModel("qwen3-asr-1.7b-bf16", "Qwen3-ASR-1.7B"));
+    const qwen = getModelPresentation(installedModel("qwen3-asr-1.7b-q6-k", "Qwen3-ASR-1.7B-Q6_K"));
+    const retiredQwen = getModelPresentation(installedModel("qwen3-asr-1.7b-bf16", "Qwen3-ASR-1.7B"));
+    expect(retiredQwen.recommendedFor).toEqual([]);
     const turbo = getModelPresentation(installedModel("ggml-large-v3-turbo-bin", "ggml-large-v3-turbo.bin"));
     const medium = getModelPresentation(installedModel("ggml-medium-bin", "ggml-medium.bin"));
-    const moss = getModelPresentation(installedModel("moss-transcribe-diarize-0.9b-f16", "MOSS Transcribe + Diarize 0.9B F16"));
-    expect(isModelRecommended(qwen, "quick_dictate")).toBe(true);
+    const moss = getModelPresentation(installedModel("moss-transcribe-diarize-q8-0", "MOSS-Transcribe-Diarize Q8_0"));
+    expect(isModelRecommended(qwen, "quick_dictate")).toBe(false);
     expect(isModelRecommended(qwen, "file_transcription")).toBe(true);
     expect(isModelRecommended(qwen, "shortcut_dictation")).toBe(false);
     const livePair = getModelPresentation(installedModel("live-pair", "Live pair · Nemotron + Parakeet"));
     expect(isModelRecommended(livePair, "shortcut_dictation")).toBe(true);
+    expect(isModelRecommended(livePair, "quick_dictate")).toBe(true);
     expect(isModelRecommended(medium, "shortcut_dictation")).toBe(false);
     expect(isModelRecommended(turbo, "shortcut_dictation")).toBe(false);
     expect(moss.recommendedFor).toEqual([]);

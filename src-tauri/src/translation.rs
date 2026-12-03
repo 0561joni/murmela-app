@@ -34,9 +34,10 @@ impl WarmAsrWorker {
             .arg(crate::transcription_worker::PERSISTENT_WORKER_ARG)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         crate::managed_process::isolate(&mut command);
         let mut child = crate::managed_process::ManagedChild::new(command.spawn()?);
+        crate::managed_process::drain_stderr(&mut child.0, "asr-worker");
         let input = child
             .stdin
             .take()
@@ -132,7 +133,7 @@ pub const MODEL_SHA256: &str = "c30995b3c145e6ef3b3a6fda63749186d83d9c8f16725ff1
 pub const MODEL_SIZE: i64 = 9_660_827_392;
 /// TranslateGemma 4B: about a third of the memory, for Macs where 12B does not fit.
 pub const COMPACT_MODEL_ID: &str = "translategemma-4b-q6-k";
-pub const PROMPT_VERSION: u32 = 5;
+pub const PROMPT_VERSION: u32 = 6;
 /// Line protocol of the resident translation helper (workers/translation).
 pub(crate) const WORKER_PROTOCOL: u64 = 3;
 
@@ -1015,10 +1016,15 @@ impl TranslationService {
             .map(|_| ())
     }
 
-    /// In Original mode the child (with its loaded model) is cached for 60 s so
-    /// back-to-back dictations skip process start and model loading. Otherwise
-    /// `worker` drops here: the process group is killed and reaped before
-    /// translation loads its model.
+    /// In Original mode the child (with its loaded model) stays cached so the
+    /// next dictation skips process start and model loading: 10 minutes with
+    /// "Keep models loaded" on, 60 s with it off. Not for good, unlike the
+    /// live pair: Qwen holds about 3 GB, and after an unload macOS usually
+    /// still has the file cached, so a reload takes about 0.4 s and early
+    /// loading hides it while the user speaks (bench, 30 Nov 2026). Memory
+    /// pressure, other jobs and model changes still release it at once.
+    /// Otherwise `worker` drops here: the process group is killed and reaped
+    /// before translation loads its model.
     pub(crate) fn keep_or_release_asr(
         &self,
         session: &DictationSession,
@@ -1026,7 +1032,11 @@ impl TranslationService {
         worker: WarmAsrWorker,
     ) {
         if session.mode == OutputMode::Original {
-            self.queue.cache_idle(permit, WARM_ASR_OWNER, worker);
+            let keep_loaded = storage::get_settings_from_db_path(&self.db_path)
+                .map(|settings| settings.live_pair_keep_loaded)
+                .unwrap_or(false);
+            self.queue
+                .cache_idle_for(permit, WARM_ASR_OWNER, worker, Some(warm_asr_idle(keep_loaded)));
         }
     }
 
@@ -1382,9 +1392,24 @@ pub fn helper_path(app: &AppHandle) -> Option<PathBuf> {
     paths.into_iter().find(|p| p.is_file())
 }
 
+/// How long the warm Whisper / Qwen worker stays after a dictation.
+fn warm_asr_idle(keep_loaded: bool) -> Duration {
+    if keep_loaded {
+        Duration::from_secs(10 * 60)
+    } else {
+        Duration::from_secs(60)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_loaded_holds_the_warm_speech_worker_for_ten_minutes() {
+        assert_eq!(warm_asr_idle(true), Duration::from_secs(600));
+        assert_eq!(warm_asr_idle(false), Duration::from_secs(60));
+    }
     #[test]
     fn output_cycle_and_wire_codes_are_stable() {
         use OutputMode::*;

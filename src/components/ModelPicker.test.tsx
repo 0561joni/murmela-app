@@ -15,12 +15,12 @@ const models: InstalledModel[] = [
     profile: "accurate",
   },
   {
-    id: "qwen3-asr-1.7b-bf16",
-    engine: "qwen3_asr_c",
-    modelName: "Qwen3-ASR-1.7B",
-    variant: "1.7B BF16",
-    localPath: "/models/qwen3-asr-1.7b-bf16",
-    sizeBytes: 4_703_041_355,
+    id: "qwen3-asr-1.7b-q6-k",
+    engine: "qwen3_asr_gguf",
+    modelName: "Qwen3-ASR-1.7B-Q6_K",
+    variant: "1.7B Q6_K (GPU)",
+    localPath: "/models/qwen3-asr-1.7b-q6-k/Qwen3-ASR-1.7B-Q6_K.gguf",
+    sizeBytes: 1_692_554_208,
     isDefault: false,
     profile: "accurate",
   },
@@ -29,9 +29,9 @@ const models: InstalledModel[] = [
 const nativeModels: InstalledModel[] = [
   {
     ...models[0],
-    id: "moss-transcribe-diarize-0.9b-f16",
-    engine: "moss-transcribe-cpp",
-    modelName: "MOSS Transcribe + Diarize 0.9B F16",
+    id: "moss-transcribe-diarize-q8-0",
+    engine: "moss_gguf",
+    modelName: "MOSS-Transcribe-Diarize Q8_0",
     capabilities: {
       supportedContexts: ["shortcut_dictation", "quick_dictate", "file_transcription"],
       nativeDiarization: true,
@@ -61,19 +61,19 @@ describe("ModelPicker", () => {
   it("shows a two-line selected value and context-specific recommendation", () => {
     render(
       <ModelPicker
-        label="Quick Dictate model"
+        label="File Transcription model"
         value={models[0].id}
         models={models}
-        context="quick_dictate"
+        context="file_transcription"
         onChange={vi.fn()}
       />,
     );
-    const trigger = screen.getByRole("button", { name: "Quick Dictate model" });
+    const trigger = screen.getByRole("button", { name: "File Transcription model" });
     expect(within(trigger).getByText("Whisper Medium")).toBeTruthy();
     expect(within(trigger).getByLabelText(/Speed .* Accuracy/)).toBeTruthy();
 
     fireEvent.click(trigger);
-    const listbox = screen.getByRole("listbox", { name: "Quick Dictate model" });
+    const listbox = screen.getByRole("listbox", { name: "File Transcription model" });
     expect(within(listbox).getByRole("option", { name: /Qwen.*Recommended/ })).toBeTruthy();
     expect(within(listbox).getAllByRole("option")).toHaveLength(2);
   });
@@ -120,9 +120,9 @@ describe("ModelPicker", () => {
     fireEvent.click(infoButton);
     expect(onChange).not.toHaveBeenCalled();
     const dialog = screen.getByRole("dialog", { name: "Qwen" });
-    expect(within(dialog).getByText("Qwen3-ASR-1.7B")).toBeTruthy();
-    expect(within(dialog).getByText("4.7 GB")).toBeTruthy();
-    expect(within(dialog).getByText("Recommended for the record button and files")).toBeTruthy();
+    expect(within(dialog).getByText("Qwen3-ASR-1.7B-Q6_K")).toBeTruthy();
+    expect(within(dialog).getByText("1.7 GB")).toBeTruthy();
+    expect(within(dialog).getByText("Recommended for files")).toBeTruthy();
     fireEvent.keyDown(document, { key: "Escape" });
     await waitFor(() => {
       expect(screen.queryByRole("dialog")).toBeNull();

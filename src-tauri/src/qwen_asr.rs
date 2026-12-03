@@ -70,6 +70,21 @@ pub const QWEN_REQUIRED_ARTIFACTS: &[(&str, i64, &str)] = &[
     ),
 ];
 
+/// Qwen3-ASR as a Q6_K GGUF for transcribe.cpp (R4/D1: 3× faster than the
+/// BF16 C port on the GPU, same accuracy). Decoded by `murmela-transcribe-worker`.
+pub const QWEN_GGUF_MODEL_ID: &str = "qwen3-asr-1.7b-q6-k";
+pub const QWEN_GGUF_ENGINE: &str = "qwen3_asr_gguf";
+/// Distinct from the BF16 name, so default-model preferences can tell them apart.
+pub const QWEN_GGUF_MODEL_NAME: &str = "Qwen3-ASR-1.7B-Q6_K";
+pub const QWEN_GGUF_MODEL_DIR: &str = "qwen3-asr-1.7b-q6-k";
+pub const QWEN_GGUF_FILE: &str = "Qwen3-ASR-1.7B-Q6_K.gguf";
+/// handy-computer/Qwen3-ASR-1.7B-gguf
+pub const QWEN_GGUF_REVISION: &str = "0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f";
+pub const QWEN_GGUF_SIZE: i64 = 1_692_554_208;
+pub const QWEN_GGUF_SHA256: &str = "c75a961b7134a6c952d89797865cb0d0376876185aee04ef6d12c31c2952e4e1";
+pub const QWEN_GGUF_REQUIRED_ARTIFACTS: &[(&str, i64, &str)] =
+    &[(QWEN_GGUF_FILE, QWEN_GGUF_SIZE, QWEN_GGUF_SHA256)];
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CompletionManifest {
@@ -117,6 +132,38 @@ pub fn discover_model(models_dir: &Path) -> Result<Option<InstalledModel>> {
         variant: "1.7B BF16".to_string(),
         local_path: model_dir.display().to_string(),
         size_bytes: QWEN_TOTAL_SIZE,
+        is_default: false,
+        profile: ModelProfile::Accurate,
+        capabilities: crate::model_metadata::ModelCapabilities::standard_asr(),
+    }))
+}
+
+/// The GGUF build, installed with the same completion record as the BF16 one.
+pub fn discover_gguf_model(models_dir: &Path) -> Result<Option<InstalledModel>> {
+    let model_dir = models_dir.join(QWEN_GGUF_MODEL_DIR);
+    let manifest: CompletionManifest = match File::open(model_dir.join(QWEN_COMPLETE_FILE))
+        .ok()
+        .and_then(|file| serde_json::from_reader(file).ok())
+    {
+        Some(manifest) => manifest,
+        None => return Ok(None),
+    };
+    if manifest.model_id != QWEN_GGUF_MODEL_ID
+        || manifest.revision != QWEN_GGUF_REVISION
+        || !matches!(
+            validate_artifacts(&model_dir, &manifest, QWEN_GGUF_REQUIRED_ARTIFACTS),
+            Ok(true)
+        )
+    {
+        return Ok(None);
+    }
+    Ok(Some(InstalledModel {
+        id: QWEN_GGUF_MODEL_ID.to_string(),
+        engine: QWEN_GGUF_ENGINE.to_string(),
+        model_name: QWEN_GGUF_MODEL_NAME.to_string(),
+        variant: "1.7B Q6_K (GPU)".to_string(),
+        local_path: model_dir.join(QWEN_GGUF_FILE).display().to_string(),
+        size_bytes: QWEN_GGUF_SIZE,
         is_default: false,
         profile: ModelProfile::Accurate,
         capabilities: crate::model_metadata::ModelCapabilities::standard_asr(),
@@ -176,7 +223,7 @@ impl QwenAsrEngine {
 
     /// Load the model into the cache without decoding (dictation warm-up).
     pub fn preload(&self, model: &InstalledModel) -> Result<()> {
-        let _run_guard = QwenRunGuard::acquire(&self.models_dir)?;
+        let _run_guard = QwenRunGuard::acquire_for(&self.models_dir, model)?;
         let mut cache = self
             .cache
             .lock()
@@ -199,7 +246,7 @@ impl QwenAsrEngine {
             ));
         }
 
-        let _run_guard = QwenRunGuard::acquire(&self.models_dir)?;
+        let _run_guard = QwenRunGuard::acquire_for(&self.models_dir, model)?;
         let forced_language = match request.language_mode {
             LanguageMode::Auto => None,
             LanguageMode::Fixed => {
@@ -259,27 +306,56 @@ impl QwenAsrEngine {
         let total_samples = prepared.samples.len().max(1) as f32;
         let mut segments = Vec::new();
         let mut warnings = Vec::new();
-        for chunk in chunks {
+        // The GPU build decodes a file's chunks in batched passes; each chunk
+        // then goes through the same checks, and only a failed one is decoded
+        // again on its own. The C port decodes one chunk at a time.
+        let group_size = context.batch_size();
+        for group in chunks.chunks(group_size) {
             crate::shutdown::ensure_running()?;
-            let start_percent = (chunk.start_sample as f32 / total_samples * 100.0).floor() as i32;
-            let end_percent = (chunk.end_sample as f32 / total_samples * 100.0).ceil() as i32;
-            if let Some(progress) = &progress {
-                progress.fetch_max(start_percent, Ordering::Relaxed);
+            let group_end_percent = (group[group.len() - 1].end_sample as f32 / total_samples * 100.0)
+                .ceil() as i32;
+            let mut first_pass: Vec<Option<Result<NativeOutput>>> = if group.len() > 1 {
+                let pieces: Vec<&[f32]> = group
+                    .iter()
+                    .map(|chunk| &prepared.samples[chunk.start_sample..chunk.end_sample])
+                    .collect();
+                context
+                    .transcribe_batch(&pieces)
+                    .map(|outputs| outputs.into_iter().map(Some).collect())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            first_pass.resize_with(group.len(), || None);
+            if group.len() > 1 {
+                if let Some(progress) = &progress {
+                    // The batch is done; its chunks are only checked from here.
+                    progress.fetch_max(group_end_percent.saturating_sub(1), Ordering::Relaxed);
+                }
             }
-            let recovery = decode_with_recovery(
-                context,
-                prepared,
-                chunk,
-                request.context_prompt.as_deref(),
-                &request.context_terms,
-                progress.as_ref(),
-                end_percent,
-                true,
-            );
-            segments.extend(recovery.segments);
-            warnings.extend(recovery.warnings);
-            if let Some(progress) = &progress {
-                progress.fetch_max(end_percent, Ordering::Relaxed);
+            for (&chunk, precomputed) in group.iter().zip(first_pass) {
+                let start_percent =
+                    (chunk.start_sample as f32 / total_samples * 100.0).floor() as i32;
+                let end_percent = (chunk.end_sample as f32 / total_samples * 100.0).ceil() as i32;
+                if let Some(progress) = &progress {
+                    progress.fetch_max(start_percent, Ordering::Relaxed);
+                }
+                let recovery = decode_with_recovery(
+                    context,
+                    prepared,
+                    chunk,
+                    request.context_prompt.as_deref(),
+                    &request.context_terms,
+                    progress.as_ref(),
+                    end_percent,
+                    true,
+                    precomputed,
+                );
+                segments.extend(recovery.segments);
+                warnings.extend(recovery.warnings);
+                if let Some(progress) = &progress {
+                    progress.fetch_max(end_percent, Ordering::Relaxed);
+                }
             }
         }
 
@@ -315,7 +391,7 @@ impl QwenAsrEngine {
 #[derive(Debug)]
 struct CachedContext {
     model_path: String,
-    context: NativeContext,
+    context: QwenRuntime,
 }
 
 fn load_into_cache(cache: &mut Option<CachedContext>, model: &InstalledModel) -> Result<()> {
@@ -326,9 +402,17 @@ fn load_into_cache(cache: &mut Option<CachedContext>, model: &InstalledModel) ->
     if needs_reload {
         *cache = None;
         let load_started = Instant::now();
-        let context = NativeContext::load(Path::new(&model.local_path)).with_context(|| {
-            "MODEL_LOAD_FAILED: Qwen3-ASR needs roughly 7 GB of working memory; try Turbo if this device cannot load it"
-        })?;
+        let context = if model.engine == QWEN_GGUF_ENGINE {
+            QwenRuntime::Gguf {
+                decoder: crate::transcribe_helper::GgufDecoder::load(Path::new(&model.local_path))?,
+                language: None,
+                prompt: None,
+            }
+        } else {
+            QwenRuntime::CPort(NativeContext::load(Path::new(&model.local_path)).with_context(|| {
+                "MODEL_LOAD_FAILED: Qwen3-ASR needs roughly 7 GB of working memory; try Turbo if this device cannot load it"
+            })?)
+        };
         *cache = Some(CachedContext {
             model_path: model.local_path.clone(),
             context,
@@ -346,6 +430,17 @@ struct QwenRunGuard {
 }
 
 impl QwenRunGuard {
+    /// One run of the CPU Qwen at a time across processes: two copies of its
+    /// 4.7 GB weights do not fit. The GPU build (about 1 GB) needs no lock;
+    /// the processing queue already orders its runs, and a file run paused
+    /// for a dictation (plan B8) must not block that dictation.
+    fn acquire_for(models_dir: &Path, model: &InstalledModel) -> Result<Option<Self>> {
+        if model.engine == QWEN_GGUF_ENGINE {
+            return Ok(None);
+        }
+        Self::acquire(models_dir).map(Some)
+    }
+
     fn acquire(models_dir: &Path) -> Result<Self> {
         fs::create_dir_all(models_dir)?;
         let file = OpenOptions::new()
@@ -374,7 +469,7 @@ struct RecoveryOutput {
 
 #[allow(clippy::too_many_arguments)]
 fn decode_with_recovery(
-    context: &mut NativeContext,
+    context: &mut QwenRuntime,
     prepared: &PreparedAudio,
     chunk: AudioChunk,
     prompt: Option<&str>,
@@ -382,6 +477,8 @@ fn decode_with_recovery(
     progress: Option<&Arc<AtomicI32>>,
     progress_ceiling: i32,
     allow_split: bool,
+    // The first decode, when a batched pass already made it.
+    precomputed: Option<Result<NativeOutput>>,
 ) -> RecoveryOutput {
     if crate::shutdown::is_shutting_down() {
         return RecoveryOutput {
@@ -392,7 +489,10 @@ fn decode_with_recovery(
     let start_ms = chunk.start_ms(prepared.sample_rate_hz);
     let end_ms = chunk.end_ms(prepared.sample_rate_hz);
     let samples = &prepared.samples[chunk.start_sample..chunk.end_sample];
-    let initial = context.transcribe(samples, progress, progress_ceiling);
+    let initial = match precomputed {
+        Some(initial) => initial,
+        None => context.transcribe(samples, progress, progress_ceiling),
+    };
     let initial_reason = initial
         .as_ref()
         .ok()
@@ -483,6 +583,7 @@ fn decode_with_recovery(
                     progress,
                     progress_ceiling,
                     false,
+                    None,
                 );
                 combined.segments.extend(recovered.segments);
                 combined.warnings.extend(recovered.warnings);
@@ -518,7 +619,9 @@ fn invalid_output_reason(text: &str, samples: &[f32], prompt_terms: &[String]) -
     prompt_leakage_reason(text, prompt_terms)
 }
 
-fn prompt_leakage_reason(text: &str, prompt_terms: &[String]) -> Option<String> {
+/// Whether the decoded text is (mostly) the dictionary prompt read back,
+/// which happens on near-silence. Also used for Whisper (`asr.rs`).
+pub(crate) fn prompt_leakage_reason(text: &str, prompt_terms: &[String]) -> Option<String> {
     if prompt_terms.len() < 3 {
         return None;
     }
@@ -774,6 +877,120 @@ const LANGUAGE_MAP: &[(&str, &str)] = &[
     ("hu", "Hungarian"),
     ("mk", "Macedonian"),
 ];
+
+/// Where Qwen3-ASR decodes: the BF16 C port in this process, or a GGUF model
+/// on the GPU in `murmela-transcribe-worker`. Chunking, the prompt and the
+/// recovery around it are the same for both.
+#[derive(Debug)]
+enum QwenRuntime {
+    CPort(NativeContext),
+    Gguf {
+        decoder: crate::transcribe_helper::GgufDecoder,
+        /// ISO code, sent with every chunk.
+        language: Option<String>,
+        prompt: Option<String>,
+    },
+}
+
+impl QwenRuntime {
+    /// `language` is a Qwen language name ("German"), as the C port takes it.
+    fn set_forced_language(&mut self, language: Option<&str>) -> Result<()> {
+        match self {
+            QwenRuntime::CPort(context) => context.set_forced_language(language),
+            QwenRuntime::Gguf { language: slot, .. } => {
+                *slot = match language {
+                    None => None,
+                    Some(name) => Some(qwen_language_code(name).map(str::to_string).ok_or_else(|| {
+                        anyhow!("MODEL_UNSUPPORTED_LANGUAGE: Qwen3-ASR does not support '{name}'")
+                    })?),
+                };
+                Ok(())
+            }
+        }
+    }
+
+    fn set_prompt(&mut self, prompt: Option<&str>) -> Result<()> {
+        match self {
+            QwenRuntime::CPort(context) => context.set_prompt(prompt),
+            QwenRuntime::Gguf { prompt: slot, .. } => {
+                *slot = prompt.map(str::to_string);
+                Ok(())
+            }
+        }
+    }
+
+    /// Chunks per decode call: batched on the GPU build, one for the C port.
+    fn batch_size(&self) -> usize {
+        match self {
+            QwenRuntime::CPort(_) => 1,
+            QwenRuntime::Gguf { .. } => crate::transcribe_helper::batch_size(
+                crate::memory_pressure::installed_bytes(),
+            ),
+        }
+    }
+
+    /// One batched pass over several chunks. `None` when the runtime cannot
+    /// batch or the whole call failed; the caller then decodes one by one.
+    fn transcribe_batch(&mut self, chunks: &[&[f32]]) -> Option<Vec<Result<NativeOutput>>> {
+        let QwenRuntime::Gguf {
+            decoder,
+            language,
+            prompt,
+        } = self
+        else {
+            return None;
+        };
+        crate::shutdown::ensure_running().ok()?;
+        match decoder.transcribe_batch(chunks, language.as_deref(), prompt.as_deref()) {
+            Ok(outputs) => Some(
+                outputs
+                    .into_iter()
+                    .map(|output| {
+                        output
+                            .map(|output| gguf_output(output, language.as_deref()))
+                            .map_err(|error| anyhow!(error))
+                    })
+                    .collect(),
+            ),
+            Err(error) => {
+                eprintln!("[qwen] batched pass failed, decoding one by one: {error:#}");
+                None
+            }
+        }
+    }
+
+    fn transcribe(
+        &mut self,
+        samples: &[f32],
+        progress: Option<&Arc<AtomicI32>>,
+        progress_ceiling: i32,
+    ) -> Result<NativeOutput> {
+        match self {
+            QwenRuntime::CPort(context) => context.transcribe(samples, progress, progress_ceiling),
+            QwenRuntime::Gguf {
+                decoder,
+                language,
+                prompt,
+            } => {
+                crate::shutdown::ensure_running()?;
+                let output = decoder.transcribe(samples, language.as_deref(), prompt.as_deref())?;
+                Ok(gguf_output(output, language.as_deref()))
+            }
+        }
+    }
+}
+
+/// A helper result in the C port's shape. transcribe.cpp reports ISO codes;
+/// the forced language stands in when the model reports none.
+fn gguf_output(output: crate::transcribe_helper::RunOutput, forced: Option<&str>) -> NativeOutput {
+    NativeOutput {
+        text: output.text,
+        language: output
+            .language
+            .or_else(|| forced.map(str::to_string))
+            .map(|code| qwen_language_name(&code).map(str::to_string).unwrap_or(code)),
+    }
+}
 
 #[derive(Debug)]
 struct NativeOutput {

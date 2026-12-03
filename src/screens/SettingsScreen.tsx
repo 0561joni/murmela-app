@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { usePermissionName } from "../hooks/usePermissionName";
 import {
   FN_KEY_SHORTCUT,
   RIGHT_OPTION_SHORTCUT,
@@ -27,7 +28,6 @@ import {
 } from "../components/ModelPicker";
 import {
   formatWorkflows,
-  getFriendlyModelName,
   getModelPresentation,
 } from "../lib/modelPresentation";
 import {
@@ -68,6 +68,10 @@ import type {
 } from "../types/domain";
 
 const LIVE_PAIR_ID = "live-pair";
+/** Cohere Transcribe: the Live dictation final pass (R4/D7), never an engine of its own. */
+const COHERE_ID = "cohere-transcribe-q6-k";
+/** Whisper Turbo Compact: offered only for languages the other engines don't know. */
+const WHISPER_TURBO_ID = "ggml-large-v3-turbo-q5_0-bin";
 
 const LIVE_PAIR_STATE_LABELS: Record<LivePairStatus["state"], string> = {
   off: "Not loaded",
@@ -96,6 +100,36 @@ const DEFAULT_PASTE_LAST_SHORTCUT = "Ctrl+Alt+V";
 
 type CaptureField = "shortcut" | "translationCycleShortcut" | "pasteLastShortcut" | "quickTranslateShortcut";
 
+/** The languages "I dictate in" offers: Cohere's European languages (Live dictation's final pass). */
+const FINAL_PASS_LANGUAGES: Array<[string, string]> = [
+  ["de", "German"],
+  ["en", "English"],
+  ["fr", "French"],
+  ["es", "Spanish"],
+  ["it", "Italian"],
+  ["pt", "Portuguese"],
+  ["nl", "Dutch"],
+  ["pl", "Polish"],
+  ["el", "Greek"],
+];
+
+/** How long the Library keeps entries; matches settings::HISTORY_RETENTION_DAYS. */
+const RETENTION_CHOICES: Array<[number, string]> = [
+  [0, "Never"],
+  [365, "After 1 year"],
+  [90, "After 3 months"],
+  [30, "After 30 days"],
+  [7, "After 7 days"],
+  [1, "After 1 day"],
+];
+
+function retentionPeriod(days: number): string {
+  if (days === 1) return "1 day";
+  if (days === 365) return "1 year";
+  if (days === 90) return "3 months";
+  return `${days} days`;
+}
+
 /** Languages every dictation engine accepts as a fixed choice (Live dictation's list). */
 const SPOKEN_LANGUAGES: Array<[string, string]> = [
   ["de", "German"],
@@ -106,6 +140,38 @@ const SPOKEN_LANGUAGES: Array<[string, string]> = [
   ["pt", "Portuguese"],
 ];
 
+/** Languages only Whisper knows: not Live dictation's six, not among Qwen's
+ * 30 (qwen_asr::LANGUAGE_MAP). Limited to those Whisper Turbo writes well. */
+const WHISPER_ONLY_LANGUAGES: Array<[string, string]> = [
+  ["af", "Afrikaans"],
+  ["az", "Azerbaijani"],
+  ["be", "Belarusian"],
+  ["bs", "Bosnian"],
+  ["bg", "Bulgarian"],
+  ["ca", "Catalan"],
+  ["hr", "Croatian"],
+  ["et", "Estonian"],
+  ["gl", "Galician"],
+  ["he", "Hebrew"],
+  ["is", "Icelandic"],
+  ["kk", "Kazakh"],
+  ["lv", "Latvian"],
+  ["lt", "Lithuanian"],
+  ["no", "Norwegian"],
+  ["sr", "Serbian"],
+  ["sk", "Slovak"],
+  ["sl", "Slovenian"],
+  ["sw", "Swahili"],
+  ["ta", "Tamil"],
+  ["uk", "Ukrainian"],
+  ["ur", "Urdu"],
+  ["cy", "Welsh"],
+];
+
+function whisperOnlyLanguageName(code: string | null | undefined): string | null {
+  return WHISPER_ONLY_LANGUAGES.find(([entry]) => entry === code)?.[1] ?? null;
+}
+
 export function SettingsScreen({
   initialSection = "general",
   onSectionChange,
@@ -115,6 +181,7 @@ export function SettingsScreen({
   onReloadModelState,
   onRunWelcomeSetup,
 }: SettingsScreenProps) {
+  const permissionName = usePermissionName();
   const melaEnabled = useMelaEnabled();
   const melaLook = useMelaLook();
   const insider = useFeedback().status?.insider ?? false;
@@ -128,10 +195,16 @@ export function SettingsScreen({
   const [termsModelId, setTermsModelId] = useState<string | null>(null);
   const [isOpeningModelsFolder, setIsOpeningModelsFolder] = useState(false);
   const [isDownloadsExpanded, setIsDownloadsExpanded] = useState(false);
-  const [isRecordEngineExpanded, setIsRecordEngineExpanded] = useState(false);
+  // A Whisper-only language picked before Whisper Turbo is installed: it is
+  // saved, with Whisper as the engine, once the download is done.
+  const [pendingWhisperLanguage, setPendingWhisperLanguage] = useState<string | null>(null);
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
   const [deletingModelId, setDeletingModelId] = useState<string | null>(null);
   const [isRescanningModels, setIsRescanningModels] = useState(false);
+  // A retention change that deletes entries now waits for a yes.
+  const [pendingRetention, setPendingRetention] = useState<
+    { field: "historyRetentionDays"; value: number } | { field: "historyRetentionAll"; value: boolean } | null
+  >(null);
   const [downloadableModels, setDownloadableModels] = useState<
     DownloadableModel[]
   >([]);
@@ -393,6 +466,15 @@ export function SettingsScreen({
     };
   }, []);
 
+  // Saves a Whisper-only language once Whisper Turbo has finished downloading.
+  const applyPendingWhisper = useRef<((value: string) => Promise<void>) | null>(null);
+  const whisperArrived = installedModels.some((model) => model.id === WHISPER_TURBO_ID);
+  useEffect(() => {
+    if (pendingWhisperLanguage && whisperArrived) {
+      void applyPendingWhisper.current?.(pendingWhisperLanguage);
+    }
+  }, [pendingWhisperLanguage, whisperArrived]);
+
   if (!settings) {
     return (
       <section className="screen">
@@ -429,23 +511,41 @@ export function SettingsScreen({
   const cycleStops = OUTPUT_MODES.filter((mode) => mode.value === "original" || cycleLanguages.includes(mode.value as Exclude<OutputMode, "original">));
   const livePairInstalled = installedModels.some((model) => model.id === LIVE_PAIR_ID);
   const livePairSelected = settings.shortcutDictationSelectedModelId === LIVE_PAIR_ID;
+  const cohereModel = downloadableModels.find((model) => model.id === COHERE_ID);
+  const cohereInstalled = Boolean(cohereModel?.installed);
+  const dictationLanguages = settings.dictationLanguages ?? [];
+  const whisperModel = downloadableModels.find((model) => model.id === WHISPER_TURBO_ID);
+  const whisperInstalled = installedModels.some((model) => model.id === WHISPER_TURBO_ID);
+  const savedWhisperLanguage =
+    settings.languageMode === "fixed" ? whisperOnlyLanguageName(settings.fixedLanguage) : null;
+  // Whisper Turbo stays out of the engine list unless it is installed,
+  // downloading, or a chosen language needs it.
+  const whisperOffered =
+    whisperInstalled ||
+    Boolean(whisperModel?.installed) ||
+    modelDownloadStatuses[WHISPER_TURBO_ID]?.state === "downloading" ||
+    savedWhisperLanguage !== null ||
+    pendingWhisperLanguage !== null;
+  const listedSpeechModels = speechModels.filter(
+    (model) => model.id !== COHERE_ID && (model.id !== WHISPER_TURBO_ID || whisperOffered),
+  );
+  applyPendingWhisper.current = handleLanguageChange;
   const dictationEngine = installedModels.find(
     (model) => model.id === settings.shortcutDictationSelectedModelId,
   );
   const recordEngine = installedModels.find(
     (model) => model.id === settings.quickDictateSelectedModelId,
   );
-  // The record button normally follows the dictation engine; its own picker
-  // only shows when they differ or when the user asks for it.
-  const recordEngineDiffers = Boolean(
-    recordEngine && dictationEngine && recordEngine.id !== dictationEngine.id,
-  );
-  const showRecordEngine = isRecordEngineExpanded || !recordEngine;
-  const recordEngineSummary = !recordEngine
-    ? "Choose an engine for the record button"
-    : recordEngineDiffers
-      ? `Uses ${getFriendlyModelName(recordEngine)}`
-      : "Uses the dictation engine";
+  /** Opens Advanced and brings the Live dictation card, where Cohere lives, into view. */
+  function openLiveDictationTuning() {
+    setGroup("advanced");
+    onSectionChange?.("advanced");
+    window.requestAnimationFrame(() =>
+      document
+        .querySelector('[aria-label="Live dictation tuning"]')
+        ?.scrollIntoView?.({ behavior: "smooth", block: "start" }),
+    );
+  }
   /** Downloads that need licence terms (Gemma) ask for agreement first. */
   async function downloadWithTerms(modelId: string) {
     const terms = await getModelTermsStatus(modelId);
@@ -462,10 +562,6 @@ export function SettingsScreen({
     ? modelDownloadStatuses[diarizationModel.id]
     : undefined;
   const diarizationDownloading = diarizationStatus?.state === "downloading";
-  const anotherDownloadActive = Object.values(modelDownloadStatuses).some(
-    (status) =>
-      status.modelId !== diarizationModel?.id && status.state === "downloading",
-  );
   const diarizationProgress =
     diarizationStatus?.progressPercent === null
       ? null
@@ -610,13 +706,32 @@ export function SettingsScreen({
   }
 
   async function handleLanguageChange(value: string) {
+    const whisper = installedModels.find((model) => model.id === WHISPER_TURBO_ID);
+    const needsWhisper = whisperOnlyLanguageName(value) !== null;
+    if (needsWhisper && !whisper) {
+      setPendingWhisperLanguage(value);
+      return;
+    }
+    setPendingWhisperLanguage(null);
     setIsSaving(true);
     setErrorMessage(null);
     try {
       await persist(
         value === "auto"
           ? { languageMode: "auto", fixedLanguage: null }
-          : { languageMode: "fixed", fixedLanguage: value },
+          : needsWhisper && whisper
+            ? {
+                languageMode: "fixed",
+                fixedLanguage: value,
+                // The other engines can't write this language.
+                shortcutDictationSelectedModelId: whisper.id,
+                shortcutDictationModelProfile: whisper.profile,
+                quickDictateSelectedModelId: whisper.id,
+                quickDictateModelProfile: whisper.profile,
+                fileTranscribeSelectedModelId: whisper.id,
+                fileTranscribeModelProfile: whisper.profile,
+              }
+            : { languageMode: "fixed", fixedLanguage: value },
         "languageMode",
       );
     } catch (error) {
@@ -788,6 +903,158 @@ export function SettingsScreen({
     );
   }
 
+  function downloadCard(model: DownloadableModel) {
+    const presentation = getModelPresentation(model);
+    const isInstalled =
+      model.installed ||
+      installedModels.some(
+        (installed) => installed.id === model.id,
+      );
+    const isUnavailable = model.availability !== "available";
+    const downloadStatus = modelDownloadStatuses[model.id];
+    const isDownloading =
+      downloadStatus?.state === "downloading";
+    const progressLabel =
+      downloadStatus?.totalBytes &&
+      downloadStatus.downloadedBytes > 0
+        ? `${formatBytes(downloadStatus.downloadedBytes)} / ${formatBytes(downloadStatus.totalBytes)}`
+        : isDownloading
+          ? `${formatBytes(downloadStatus?.downloadedBytes ?? 0)} downloaded`
+          : null;
+    return (
+      <article
+        key={model.id}
+        className="downloadable-model-card"
+      >
+        <div className="downloadable-model-copy">
+          <div className="downloadable-model-heading">
+            <ModelSummary
+              presentation={presentation}
+              recommendation={presentation.recommendedFor.length > 0 ? "Recommended" : null}
+            />
+            <ModelInfoButton model={model} />
+          </div>
+          <p className="downloadable-model-meta">
+            {formatBytes(model.sizeBytes)} ·{" "}
+            {model.id === COHERE_ID
+              ? "Works for: Live dictation's final text"
+              : `Works for: ${formatWorkflows(model.capabilities)}`}
+          </p>
+          {model.availabilityReason ? (
+            <p className="downloadable-model-meta">
+              {model.availabilityReason}
+            </p>
+          ) : null}
+          {model.installed && model.supersededBy
+            ? supersededNote(model, downloadableModels)
+            : null}
+          {model.origin === "custom" ? (
+            <p className="downloadable-model-meta warning-text">
+              Added to the models folder by hand · not verified by Murmela · use at your own risk
+            </p>
+          ) : null}
+          {model.licenseUrl ? <p className="downloadable-model-meta"><a href={model.licenseUrl} target="_blank" rel="noreferrer">Model licence</a></p> : null}
+          {isDownloading ? (
+            <div className="model-download-progress">
+              <div className="model-download-progress-track">
+                <div
+                  className={
+                    downloadStatus.progressPercent === null
+                      ? "model-download-progress-bar is-indeterminate"
+                      : "model-download-progress-bar"
+                  }
+                  style={
+                    downloadStatus.progressPercent === null
+                      ? undefined
+                      : {
+                          width: `${downloadStatus.progressPercent}%`,
+                        }
+                  }
+                />
+              </div>
+              <div className="model-download-progress-meta">
+                <span>
+                  {downloadStatus.progressPercent === null
+                    ? "Downloading…"
+                    : `${Math.round(downloadStatus.progressPercent)}%`}
+                </span>
+                {progressLabel ? (
+                  <span>{progressLabel}</span>
+                ) : null}
+              </div>
+              {downloadStatus.currentArtifact ? (
+                <span className="downloadable-model-meta">
+                  File {downloadStatus.artifactIndex ?? 1} of{" "}
+                  {downloadStatus.artifactCount}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+          {downloadStatus?.state === "failed" &&
+          downloadStatus.errorMessage ? (
+            <p className="error-text model-download-error">
+              {readableError(downloadStatus.errorMessage)}
+            </p>
+          ) : null}
+        </div>
+        <div className="downloadable-model-actions">
+          <span
+            className={
+              isInstalled
+                ? "status-pill status-pill-success"
+                : isDownloading
+                  ? "status-pill status-pill-processing"
+                  : downloadStatus?.state === "failed"
+                    ? "status-pill status-pill-error"
+                    : downloadStatus?.state === "completed"
+                      ? "status-pill status-pill-success"
+                      : "status-pill status-pill-idle"
+            }
+          >
+            {isInstalled
+              ? "Installed"
+              : isUnavailable
+                ? "Unavailable"
+                : isDownloading
+                  ? "Downloading"
+                  : downloadStatus?.state === "failed"
+                    ? "Failed"
+                    : downloadStatus?.state === "completed"
+                      ? "Downloaded"
+                      : "Available"}
+          </span>
+          {model.installed ? deleteControl(model, presentation.friendlyName) : null}
+          {!isUnavailable && !isInstalled ? (
+            <IconButton
+              icon={
+                isDownloading
+                  ? "xCircle"
+                  : downloadStatus?.state === "failed"
+                    ? "retry"
+                    : "download"
+              }
+              label={
+                isDownloading
+                  ? `Cancel download of ${presentation.friendlyName}`
+                  : downloadStatus?.state === "failed"
+                    ? `Retry download of ${presentation.friendlyName}`
+                    : `Download ${presentation.friendlyName}`
+              }
+              tone={isDownloading ? "danger" : "default"}
+              onClick={() => {
+                if (isDownloading) {
+                  void handleCancelModelDownload(model.id);
+                } else {
+                  void handleDownloadModel(model.id);
+                }
+              }}
+            />
+          ) : null}
+        </div>
+      </article>
+    );
+  }
+
   return (
     <section className="screen settings-screen">
       <PageHeader
@@ -922,6 +1189,107 @@ export function SettingsScreen({
               </div>
               {fieldFeedback("saveHistory")}
             </div>
+            <div className="setting-row">
+              <div className="setting-copy">
+                <p className="setting-title">Delete automatically</p>
+                <p className="muted">
+                  Dictations and translations older than this are deleted from this computer
+                  {settings.historyRetentionAll ? ", and so are file and meeting transcripts" : ""}.
+                </p>
+              </div>
+              <div className="setting-control">
+                <select
+                  aria-label="Delete Library entries automatically"
+                  value={settings.historyRetentionDays ?? 0}
+                  disabled={isSaving}
+                  onChange={(event) => {
+                    const days = Number(event.target.value);
+                    const current = settings.historyRetentionDays ?? 0;
+                    // Keeping more needs no confirmation; deleting sooner does.
+                    if (days === 0 || (current !== 0 && days > current)) {
+                      setPendingRetention(null);
+                      void handleChange("historyRetentionDays", days);
+                    } else {
+                      setPendingRetention({ field: "historyRetentionDays", value: days });
+                    }
+                  }}
+                >
+                  {RETENTION_CHOICES.map(([days, label]) => (
+                    <option key={days} value={days}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {fieldFeedback("historyRetentionDays")}
+            </div>
+            {(settings.historyRetentionDays ?? 0) > 0 ? (
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <p className="setting-title">Include file and meeting transcripts</p>
+                  <p className="muted">
+                    The audio files you transcribed stay where they are; a recorded meeting&apos;s audio is deleted with
+                    its transcript.
+                  </p>
+                </div>
+                <div className="setting-control">
+                  <button
+                    disabled={isSaving}
+                    aria-label="Include file and meeting transcripts"
+                    type="button"
+                    className={settings.historyRetentionAll ? "switch-button is-on" : "switch-button"}
+                    aria-pressed={settings.historyRetentionAll}
+                    onClick={() => {
+                      if (settings.historyRetentionAll) {
+                        setPendingRetention(null);
+                        void handleChange("historyRetentionAll", false);
+                      } else {
+                        setPendingRetention({ field: "historyRetentionAll", value: true });
+                      }
+                    }}
+                  >
+                    <span className="switch-thumb" />
+                  </button>
+                  <span className="setting-state">{settings.historyRetentionAll ? "Included" : "Kept"}</span>
+                </div>
+                {fieldFeedback("historyRetentionAll")}
+              </div>
+            ) : null}
+            {pendingRetention ? (
+              <div className="glass-subtle confirm-panel" role="alertdialog" aria-label="Confirm automatic deletion">
+                <p className="transcript-title">
+                  {pendingRetention.field === "historyRetentionDays"
+                    ? `Delete entries older than ${retentionPeriod(pendingRetention.value)}?`
+                    : `Also delete file and meeting transcripts after ${retentionPeriod(settings.historyRetentionDays)}?`}
+                </p>
+                <p className="muted">
+                  {pendingRetention.field === "historyRetentionDays"
+                    ? `Dictations and translations${settings.historyRetentionAll ? ", file and meeting transcripts" : ""} older than that are deleted now, and from then on as they reach that age.`
+                    : "Older ones are deleted now, and from then on as they reach that age."}{" "}
+                  This can&apos;t be undone.
+                </p>
+                <div className="toolbar action-segment">
+                  <button
+                    className="danger-button"
+                    disabled={isSaving}
+                    onClick={() => {
+                      const pending = pendingRetention;
+                      setPendingRetention(null);
+                      if (pending.field === "historyRetentionDays") {
+                        void handleChange("historyRetentionDays", pending.value);
+                      } else {
+                        void handleChange("historyRetentionAll", pending.value);
+                      }
+                    }}
+                  >
+                    Yes, delete automatically
+                  </button>
+                  <button disabled={isSaving} onClick={() => setPendingRetention(null)}>
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : null}
           </article>
           {onRunWelcomeSetup ? (
             <article className="settings-card settings-card-wide" aria-label="Welcome setup">
@@ -1030,7 +1398,10 @@ export function SettingsScreen({
             <label className="field-stack">
               <span>Language you speak</span>
               <select
-                value={settings.languageMode === "fixed" && settings.fixedLanguage ? settings.fixedLanguage : "auto"}
+                value={
+                  pendingWhisperLanguage ??
+                  (settings.languageMode === "fixed" && settings.fixedLanguage ? settings.fixedLanguage : "auto")
+                }
                 disabled={isSaving}
                 onChange={(event) => void handleLanguageChange(event.target.value)}
               >
@@ -1038,11 +1409,29 @@ export function SettingsScreen({
                 {SPOKEN_LANGUAGES.map(([code, name]) => (
                   <option key={code} value={code}>{name}</option>
                 ))}
+                <optgroup label="Needs Whisper Turbo">
+                  {WHISPER_ONLY_LANGUAGES.map(([code, name]) => (
+                    <option key={code} value={code}>{name}</option>
+                  ))}
+                </optgroup>
               </select>
             </label>
             <p className="muted">
               Automatic also follows you when you switch languages mid-sentence. Pick one if short dictations come out in the wrong language. MOSS and VibeVoice always detect the language themselves.
             </p>
+            {pendingWhisperLanguage && !whisperInstalled ? (
+              <div className="whisper-language-offer">
+                <p className="notice-text">
+                  Only Whisper Turbo writes {whisperOnlyLanguageName(pendingWhisperLanguage)}. Download it below; once
+                  it is here, Murmela uses it for dictation and files.
+                </p>
+                {whisperModel ? <div className="downloadable-models">{downloadCard(whisperModel)}</div> : null}
+              </div>
+            ) : savedWhisperLanguage ? (
+              <p className="muted">
+                {savedWhisperLanguage} is written by Whisper Turbo: the other engines don&apos;t know it.
+              </p>
+            ) : null}
             {fieldFeedback("languageMode")}
           </article>
           <article className="glass-subtle settings-card settings-card-wide" aria-label="Dictation shortcut">
@@ -1160,10 +1549,10 @@ export function SettingsScreen({
               <div className="setting-copy">
                 <p className="setting-title">
                   Auto paste after dictation
-                  <HelpHint title="Pasting and Accessibility">
+                  <HelpHint title={`Pasting and ${permissionName}`}>
                     <p>
                       To put text where your cursor is, Murmela presses ⌘V for you. macOS only allows that for apps
-                      you turn on under Privacy &amp; Security → Accessibility, and describes it as “control this
+                      you turn on under Privacy &amp; Security → {permissionName}, and describes it as “control this
                       computer”.
                     </p>
                     <p>
@@ -1241,6 +1630,97 @@ export function SettingsScreen({
                 </span>
               </div>
               {fieldFeedback("volumeDuckingEnabled")}
+            </div>
+            <div className="setting-row">
+              <div className="setting-copy">
+                <p className="setting-title">Remove filler words</p>
+                <p className="muted">
+                  Takes out “um”, “äh”, “euh” and words repeated three times in
+                  a row from dictations. Transcribed files keep every word.
+                </p>
+              </div>
+              <div className="setting-control">
+                <button
+                  disabled={isSaving}
+                  aria-label="Remove filler words"
+                  type="button"
+                  className={
+                    settings.removeFillers
+                      ? "switch-button is-on"
+                      : "switch-button"
+                  }
+                  aria-pressed={settings.removeFillers}
+                  onClick={() =>
+                    void handleChange("removeFillers", !settings.removeFillers)
+                  }
+                >
+                  <span className="switch-thumb" />
+                </button>
+                <span className="setting-state">
+                  {settings.removeFillers ? "On" : "Off, word for word"}
+                </span>
+              </div>
+              {fieldFeedback("removeFillers")}
+            </div>
+            <div className="setting-row">
+              <div className="setting-copy">
+                <p className="setting-title">Paragraphs in long dictations</p>
+                <p className="muted">
+                  Starts a new paragraph every few sentences in dictations longer than 30 seconds.
+                </p>
+              </div>
+              <div className="setting-control">
+                <button
+                  disabled={isSaving}
+                  aria-label="Paragraphs in long dictations"
+                  type="button"
+                  className={
+                    settings.paragraphBreaks
+                      ? "switch-button is-on"
+                      : "switch-button"
+                  }
+                  aria-pressed={settings.paragraphBreaks}
+                  onClick={() =>
+                    void handleChange("paragraphBreaks", !settings.paragraphBreaks)
+                  }
+                >
+                  <span className="switch-thumb" />
+                </button>
+                <span className="setting-state">
+                  {settings.paragraphBreaks ? "On" : "Off, one block"}
+                </span>
+              </div>
+              {fieldFeedback("paragraphBreaks")}
+            </div>
+            <div className="setting-row">
+              <div className="setting-copy">
+                <p className="setting-title">Space after pasted text</p>
+                <p className="muted">
+                  Adds a space after each pasted dictation, so the next one starts a new word.
+                </p>
+              </div>
+              <div className="setting-control">
+                <button
+                  disabled={isSaving}
+                  aria-label="Space after pasted text"
+                  type="button"
+                  className={
+                    settings.trailingSpace
+                      ? "switch-button is-on"
+                      : "switch-button"
+                  }
+                  aria-pressed={settings.trailingSpace}
+                  onClick={() =>
+                    void handleChange("trailingSpace", !settings.trailingSpace)
+                  }
+                >
+                  <span className="switch-thumb" />
+                </button>
+                <span className="setting-state">
+                  {settings.trailingSpace ? "On" : "Off"}
+                </span>
+              </div>
+              {fieldFeedback("trailingSpace")}
             </div>
           </article>
           <article className="glass-subtle settings-card settings-card-wide" aria-label="Paste last dictation">
@@ -1335,7 +1815,7 @@ export function SettingsScreen({
                         {model.installed && installedTranslationModels.length > 1 && !selected ? (
                           <ActionButton variant="primary" disabled={isSaving} action={() => handleChange("translationModelId", model.id)}>Use this engine</ActionButton>
                         ) : null}
-                        <ActionButton disabled={model.availability !== "available" || Object.values(modelDownloadStatuses).some((status) => status.state === "downloading")}
+                        <ActionButton disabled={model.availability !== "available"}
                           aria-label={(model.installed ? "Check and repair " : "Download ") + model.modelName}
                           action={() => downloadWithTerms(model.id)}>
                           {model.installed ? "Check and repair" : "Download"}
@@ -1470,40 +1950,9 @@ export function SettingsScreen({
                 disabled={isSaving}
                 onChange={handleDictationEngineChange}
               />
-              <p className="muted">Used for the dictation shortcut and, when it can, the record button on the Dictate screen.</p>
+              <p className="muted">Used for the dictation shortcut in any app.</p>
             </div>
             {fieldFeedback("shortcutDictationSelectedModelId")}
-            <div className="record-engine">
-              <button
-                type="button"
-                className="downloads-accordion-button record-engine-toggle"
-                aria-expanded={showRecordEngine}
-                onClick={() => setIsRecordEngineExpanded((current) => !current)}
-              >
-                <span className="downloads-accordion-copy">
-                  <span>Record button</span>
-                  <span className="muted">{recordEngineSummary}</span>
-                </span>
-                <span className={showRecordEngine ? "downloads-chevron is-open" : "downloads-chevron"}>
-                  <svg viewBox="0 0 20 20" aria-hidden="true">
-                    <path d="m6 8 4 4 4-4" />
-                  </svg>
-                </span>
-              </button>
-              {showRecordEngine ? (
-                <div className="field-stack">
-                  <ModelPicker
-                    label="Record button engine"
-                    value={settings.quickDictateSelectedModelId ?? ""}
-                    models={installedModels}
-                    context="quick_dictate"
-                    disabled={isSaving}
-                    onChange={handleQuickDictateModelChange}
-                  />
-                  {fieldFeedback("quickDictateSelectedModelId")}
-                </div>
-              ) : null}
-            </div>
             {livePairSelected && !settings.launchAtLoginEnabled ? (
               <div className="setting-row">
                 <p className="muted">
@@ -1517,6 +1966,20 @@ export function SettingsScreen({
                 </ActionButton>
               </div>
             ) : null}
+          </article>
+          <article className="glass-subtle settings-card settings-card-wide" aria-label="Record button engine">
+            <div className="field-stack">
+              <ModelPicker
+                label="Record button engine"
+                value={settings.quickDictateSelectedModelId ?? ""}
+                models={installedModels}
+                context="quick_dictate"
+                disabled={isSaving}
+                onChange={handleQuickDictateModelChange}
+              />
+              <p className="muted">Used for the record button on the Dictate screen. It follows the dictation engine unless you choose another.</p>
+            </div>
+            {fieldFeedback("quickDictateSelectedModelId")}
           </article>
           <article className="glass-subtle settings-card settings-card-wide" aria-label="File engine">
             <div className="field-stack">
@@ -1544,7 +2007,8 @@ export function SettingsScreen({
                   <span>Download engines</span>
                   <p className="muted">
                     {formatDownloadSummary(
-                      speechModels.filter((model) => (model.origin ?? "catalog") === "catalog"),
+                      // Counts the engines listed below; Cohere has its own card.
+                      listedSpeechModels.filter((model) => (model.origin ?? "catalog") === "catalog"),
                       installedModels,
                       modelDownloadStatuses,
                     )}
@@ -1567,160 +2031,25 @@ export function SettingsScreen({
               </button>
               {isDownloadsExpanded ? (
                 <div className="downloadable-models">
-                  {speechModels.map((model) => {
-                    const presentation = getModelPresentation(model);
-                    const isInstalled =
-                      model.installed ||
-                      installedModels.some(
-                        (installed) => installed.id === model.id,
-                      );
-                    const isUnavailable = model.availability !== "available";
-                    const downloadStatus = modelDownloadStatuses[model.id];
-                    const isDownloading =
-                      downloadStatus?.state === "downloading";
-                    const anotherDownloadActive = Object.values(
-                      modelDownloadStatuses,
-                    ).some(
-                      (status) =>
-                        status.modelId !== model.id &&
-                        status.state === "downloading",
-                    );
-                    const progressLabel =
-                      downloadStatus?.totalBytes &&
-                      downloadStatus.downloadedBytes > 0
-                        ? `${formatBytes(downloadStatus.downloadedBytes)} / ${formatBytes(downloadStatus.totalBytes)}`
-                        : isDownloading
-                          ? `${formatBytes(downloadStatus?.downloadedBytes ?? 0)} downloaded`
-                          : null;
-                    return (
-                      <article
-                        key={model.id}
-                        className="downloadable-model-card"
-                      >
-                        <div className="downloadable-model-copy">
-                          <div className="downloadable-model-heading">
-                            <ModelSummary
-                              presentation={presentation}
-                              recommendation={presentation.recommendedFor.length > 0 ? "Recommended" : null}
-                            />
-                            <ModelInfoButton model={model} />
-                          </div>
-                          <p className="downloadable-model-meta">
-                            {formatBytes(model.sizeBytes)} · Works for: {formatWorkflows(model.capabilities)}
-                          </p>
-                          {model.availabilityReason ? (
-                            <p className="downloadable-model-meta">
-                              {model.availabilityReason}
-                            </p>
-                          ) : null}
-                          {model.origin === "custom" ? (
-                            <p className="downloadable-model-meta warning-text">
-                              Added to the models folder by hand · not verified by Murmela · use at your own risk
-                            </p>
-                          ) : null}
-                          {model.licenseUrl ? <p className="downloadable-model-meta"><a href={model.licenseUrl} target="_blank" rel="noreferrer">Model licence</a></p> : null}
-                          {isDownloading ? (
-                            <div className="model-download-progress">
-                              <div className="model-download-progress-track">
-                                <div
-                                  className={
-                                    downloadStatus.progressPercent === null
-                                      ? "model-download-progress-bar is-indeterminate"
-                                      : "model-download-progress-bar"
-                                  }
-                                  style={
-                                    downloadStatus.progressPercent === null
-                                      ? undefined
-                                      : {
-                                          width: `${downloadStatus.progressPercent}%`,
-                                        }
-                                  }
-                                />
-                              </div>
-                              <div className="model-download-progress-meta">
-                                <span>
-                                  {downloadStatus.progressPercent === null
-                                    ? "Downloading…"
-                                    : `${Math.round(downloadStatus.progressPercent)}%`}
-                                </span>
-                                {progressLabel ? (
-                                  <span>{progressLabel}</span>
-                                ) : null}
-                              </div>
-                              {downloadStatus.currentArtifact ? (
-                                <span className="downloadable-model-meta">
-                                  File {downloadStatus.artifactIndex ?? 1} of{" "}
-                                  {downloadStatus.artifactCount}
-                                </span>
-                              ) : null}
-                            </div>
-                          ) : null}
-                          {downloadStatus?.state === "failed" &&
-                          downloadStatus.errorMessage ? (
-                            <p className="error-text model-download-error">
-                              {readableError(downloadStatus.errorMessage)}
-                            </p>
-                          ) : null}
-                        </div>
-                        <div className="downloadable-model-actions">
-                          <span
-                            className={
-                              isInstalled
-                                ? "status-pill status-pill-success"
-                                : isDownloading
-                                  ? "status-pill status-pill-processing"
-                                  : downloadStatus?.state === "failed"
-                                    ? "status-pill status-pill-error"
-                                    : downloadStatus?.state === "completed"
-                                      ? "status-pill status-pill-success"
-                                      : "status-pill status-pill-idle"
-                            }
-                          >
-                            {isInstalled
-                              ? "Installed"
-                              : isUnavailable
-                                ? "Unavailable"
-                                : isDownloading
-                                  ? "Downloading"
-                                  : downloadStatus?.state === "failed"
-                                    ? "Failed"
-                                    : downloadStatus?.state === "completed"
-                                      ? "Downloaded"
-                                      : "Available"}
-                          </span>
-                          {model.installed ? deleteControl(model, presentation.friendlyName) : null}
-                          {!isUnavailable && !isInstalled ? (
-                            <IconButton
-                              icon={
-                                isDownloading
-                                  ? "xCircle"
-                                  : downloadStatus?.state === "failed"
-                                    ? "retry"
-                                    : "download"
-                              }
-                              label={
-                                isDownloading
-                                  ? `Cancel download of ${presentation.friendlyName}`
-                                  : downloadStatus?.state === "failed"
-                                    ? `Retry download of ${presentation.friendlyName}`
-                                    : `Download ${presentation.friendlyName}`
-                              }
-                              tone={isDownloading ? "danger" : "default"}
-                              disabled={!isDownloading && anotherDownloadActive}
-                              onClick={() => {
-                                if (isDownloading) {
-                                  void handleCancelModelDownload(model.id);
-                                } else {
-                                  void handleDownloadModel(model.id);
-                                }
-                              }}
-                            />
-                          ) : null}
-                        </div>
-                      </article>
-                    );
-                  })}
+                  {listedSpeechModels.map(downloadCard)}
+                  {whisperOffered ? null : (
+                    <p className="muted">
+                      Speak a language the engines above don&apos;t know? Pick it under Dictation → Language you speak,
+                      and Murmela offers Whisper Turbo for it.
+                    </p>
+                  )}
                 </div>
+              ) : null}
+              {cohereModel && livePairInstalled ? (
+                <p className="muted cohere-pointer">
+                  {cohereInstalled
+                    ? "Cohere, for more accurate Live dictation text, is installed. Its settings are in "
+                    : "Cohere makes Live dictation's final text more accurate. Download it in "}
+                  <button type="button" className="link-button" onClick={openLiveDictationTuning}>
+                    Advanced → Live dictation tuning
+                  </button>
+                  .
+                </p>
               ) : null}
             </div>
           </article>
@@ -1763,9 +2092,7 @@ export function SettingsScreen({
                         !pro ||
                         isSaving ||
                         !diarizationModel ||
-                        diarizationModel.availability !== "available" ||
-                        (!settings.fileDiarizationEnabled &&
-                          anotherDownloadActive)
+                        diarizationModel.availability !== "available"
                       }
                       onClick={() =>
                         void handleChange(
@@ -1836,7 +2163,6 @@ export function SettingsScreen({
                     <IconButton
                       icon="retry"
                       label="Retry speaker model download"
-                      disabled={anotherDownloadActive}
                       onClick={() =>
                         diarizationModel &&
                         void handleDownloadModel(diarizationModel.id)
@@ -2119,6 +2445,16 @@ export function SettingsScreen({
                     you press the key. When off, it loads on each press, which adds a short wait, and frees the
                     memory after a minute.
                   </p>
+                  <p>
+                    <strong>More accurate final text</strong> lets Cohere Transcribe write the whole dictation again
+                    after you let go. In Murmela's tests it made an eighth to a quarter fewer mistakes, and it adds about a
+                    third of a second to a ten-second dictation. If its text looks wrong, Murmela keeps the Live
+                    dictation text.
+                  </p>
+                  <p>
+                    <strong>I dictate in</strong> tells it which languages to expect. Nothing ticked means your
+                    Mac&apos;s preferred languages.
+                  </p>
                 </HelpHint>
               </h3>
               {livePairInstalled ? <>
@@ -2168,6 +2504,64 @@ export function SettingsScreen({
                   </div>
                   {fieldFeedback("livePairKeepLoaded")}
                 </div>
+                <div className="setting-row">
+                  <div className="setting-copy">
+                    <p className="setting-title">More accurate final text</p>
+                    <p className="muted">
+                      {cohereInstalled
+                        ? "After you let go, Cohere Transcribe writes the dictation again on the graphics chip. Adds about a third of a second; about 2 GB of memory while loaded, released after 10 minutes without a dictation."
+                        : "After you let go, Cohere Transcribe writes the dictation again on the graphics chip: fewer mistakes for about a third of a second. Needs the download below (2 GB)."}
+                    </p>
+                  </div>
+                  {cohereInstalled ? (
+                    <div className="setting-control">
+                      <button
+                        disabled={isSaving}
+                        aria-label="More accurate final text"
+                        type="button"
+                        className={settings.livePairFinalPass ? "switch-button is-on" : "switch-button"}
+                        aria-pressed={settings.livePairFinalPass}
+                        onClick={() => void handleChange("livePairFinalPass", !settings.livePairFinalPass)}
+                      >
+                        <span className="switch-thumb" />
+                      </button>
+                      <span className="setting-state">{settings.livePairFinalPass ? "On" : "Off"}</span>
+                    </div>
+                  ) : null}
+                  {fieldFeedback("livePairFinalPass")}
+                </div>
+                {cohereModel ? <div className="downloadable-models">{downloadCard(cohereModel)}</div> : null}
+                {cohereInstalled && settings.livePairFinalPass ? (
+                  <fieldset className="cycle-languages">
+                    <legend>I dictate in</legend>
+                    <div className="cycle-language-options">
+                      {FINAL_PASS_LANGUAGES.map(([code, name]) => (
+                        <label key={code} className="cycle-language">
+                          <input
+                            type="checkbox"
+                            disabled={isSaving}
+                            checked={dictationLanguages.includes(code)}
+                            onChange={(event) =>
+                              void handleChange(
+                                "dictationLanguages",
+                                event.target.checked
+                                  ? [...dictationLanguages, code]
+                                  : dictationLanguages.filter((language) => language !== code),
+                              )
+                            }
+                          />
+                          <span>{name}</span>
+                        </label>
+                      ))}
+                    </div>
+                    <p className="muted">
+                      {dictationLanguages.length === 0
+                        ? "Nothing ticked: Murmela uses your Mac's preferred languages."
+                        : "Murmela only expects these languages in the final text."}
+                    </p>
+                  </fieldset>
+                ) : null}
+                {cohereInstalled && settings.livePairFinalPass ? fieldFeedback("dictationLanguages") : null}
               </> : null}
             </article>
           ) : null}
@@ -2294,6 +2688,21 @@ function DeleteModelControl({
   );
 }
 
+/** On a retired model's card: point to its replacement, or once that is
+ * installed, say this copy can go. */
+function supersededNote(model: DownloadableModel, catalog: DownloadableModel[]) {
+  const replacement = catalog.find((candidate) => candidate.id === model.supersededBy);
+  if (!replacement) return null;
+  const name = getModelPresentation(replacement).friendlyName;
+  return (
+    <p className="downloadable-model-meta">
+      {replacement.installed
+        ? `${name} is installed and gives the same results faster. Once you have chosen it for dictation and files, you can delete this copy to free ${formatBytes(model.sizeBytes)}.`
+        : `A faster version is available: ${name} (${formatBytes(replacement.sizeBytes)} download), listed with the other engines.`}
+    </p>
+  );
+}
+
 function formatDownloadSummary(
   downloadableModels: DownloadableModel[],
   installedModels: InstalledModel[],
@@ -2308,17 +2717,18 @@ function formatDownloadSummary(
           installed.id === model.id || installed.modelName === model.modelName,
       ),
   ).length;
-  const activeStatus = Object.values(statuses).find(
-    (status) => modelIds.has(status.modelId) && status.state === "downloading",
-  );
-  if (activeStatus) {
-    const activeModel = downloadableModels.find(
-      (model) => model.id === activeStatus.modelId,
-    );
-    const activeName = activeModel
-      ? getModelPresentation(activeModel).friendlyName
-      : activeStatus.modelName;
-    return `${installedCount} of ${downloadableModels.length} installed · Downloading ${activeName}`;
+  const activeNames = Object.values(statuses)
+    .filter((status) => modelIds.has(status.modelId) && status.state === "downloading")
+    .map((status) => {
+      const activeModel = downloadableModels.find((model) => model.id === status.modelId);
+      return activeModel ? getModelPresentation(activeModel).friendlyName : status.modelName;
+    });
+  if (activeNames.length > 0) {
+    const names =
+      activeNames.length === 1
+        ? activeNames[0]
+        : `${activeNames.slice(0, -1).join(", ")} and ${activeNames[activeNames.length - 1]}`;
+    return `${installedCount} of ${downloadableModels.length} installed · Downloading ${names}`;
   }
   return `${installedCount} of ${downloadableModels.length} installed`;
 }

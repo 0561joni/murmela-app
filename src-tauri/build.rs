@@ -7,10 +7,12 @@ fn main() {
     tauri_build::build()
 }
 
-/// ggml's Metal code (inside whisper-rs) uses `@available`, which needs
-/// `___isPlatformVersionAtLeast` from clang's runtime. With LTO in the release
-/// profile the linker no longer finds it on its own, so name the library here.
-/// Only pulled in where something needs it.
+/// Code that uses `@available` needs `___isPlatformVersionAtLeast` from
+/// clang's runtime; with LTO in the release profile the linker no longer finds
+/// it on its own, so name the library here. It was added for whisper-rs's ggml
+/// (gone since R4/D4: Whisper runs in the transcribe.cpp helper); a static
+/// library only contributes what something references, so keeping it costs
+/// nothing.
 fn link_clang_runtime() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;

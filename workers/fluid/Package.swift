@@ -6,11 +6,11 @@ let package = Package(
     name: "MurmelaFluidWorker",
     platforms: [.macOS(.v14)],
     dependencies: [
-        // Pinned to v0.17.5 by exact revision (see manifest.json). The
+        // Pinned to v0.18.5 by exact revision (see manifest.json). The
         // NemoTextProcessing trait links a prebuilt binary and is not needed.
         .package(
             url: "https://github.com/FluidInference/FluidAudio.git",
-            revision: "0b1f46289fe27d95b5e66ad8be46e64f5ee02ae7",
+            revision: "84f3724aa6fd7b53cb90360270acdf0276665fb4",
             traits: []
         )
     ],

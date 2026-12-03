@@ -1,3 +1,4 @@
+import { VOCABULARY_LEARNED_EVENT } from "./components/FixWordArea";
 import murmelaMark from "./assets/murmela-mark.png";
 import { useDictationTranslation } from "./hooks/useDictationTranslation";
 import { setDictationOutputMode, retryDictationTranslation, retryStreamingDictation, listenTranslationErrors } from "./lib/translationApi";
@@ -54,6 +55,7 @@ import { useReviewJobs } from "./hooks/useReviewJobs";
 import { reviewKey, isReviewJobActive } from "./lib/reviewApi";
 import type { ReviewRef } from "./types/domain";
 import { DictateScreen } from "./screens/DictateScreen";
+import { clearFirstRunProgress, firstRunInterrupted } from "./lib/firstRunProgress";
 import { FirstRunSetup } from "./screens/FirstRunSetup";
 import { FilesScreen, isFileWorking } from "./screens/FilesScreen";
 import { MeetingsScreen } from "./screens/MeetingsScreen";
@@ -932,7 +934,9 @@ export function App() {
   useEffect(() => {
     if (!readiness || firstRunChecked.current) return;
     firstRunChecked.current = true;
-    if (readiness.firstRunCompleted === false && readiness.shortcutModelReady === false) {
+    // An unfinished setup comes back at its step even when the engine is
+    // ready by now (Murmela quit while the user granted a permission).
+    if (readiness.firstRunCompleted === false && (readiness.shortcutModelReady === false || firstRunInterrupted())) {
       setFirstRunOpen(true);
     }
   }, [readiness]);
@@ -1035,6 +1039,7 @@ export function App() {
 
   const closeFirstRun = useCallback(async () => {
     await completeFirstRun();
+    clearFirstRunProgress();
     setFirstRunOpen(false);
     void refreshReadiness();
   }, [refreshReadiness]);
@@ -1242,6 +1247,21 @@ export function App() {
         .sort((left, right) => left.canonical.localeCompare(right.canonical)),
     );
   }
+
+  // A spelling learned from a transcript ("Always write it as …", plan E5).
+  useEffect(() => {
+    const learned = (event: Event) => {
+      const term = (event as CustomEvent<VocabularyTerm>).detail;
+      if (!term) return;
+      setVocabularyTerms((current) =>
+        [...current.filter((item) => item.id !== term.id), term].sort((left, right) =>
+          left.canonical.localeCompare(right.canonical),
+        ),
+      );
+    };
+    window.addEventListener(VOCABULARY_LEARNED_EVENT, learned);
+    return () => window.removeEventListener(VOCABULARY_LEARNED_EVENT, learned);
+  }, []);
 
   async function removeVocabulary(termId: string) {
     await deleteVocabularyTerm(termId);

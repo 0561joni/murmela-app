@@ -88,3 +88,63 @@ mod tests {
         println!("microphone permission: {state:?}");
     }
 }
+
+/// What System Settings calls the permission Murmela needs to paste (post ⌘V)
+/// and to watch its dictation key. macOS renamed it twice:
+/// - before 27: "Accessibility";
+/// - 27.0–27.2: "Device Control and Data Access" (read from this Mac's own
+///   System Settings strings on 27.0.1);
+/// - 27.3 and later: "System & App Protection Override", the half of the
+///   split permission that lets an app control other apps (Apple's 27.3
+///   release notes; which half Murmela needs follows VoiceInk and still has
+///   to be confirmed on a 27.3 machine).
+pub fn control_permission_name() -> &'static str {
+    permission_name_for(macos_version())
+}
+
+fn permission_name_for(version: Option<(u32, u32)>) -> &'static str {
+    match version {
+        Some((major, minor)) if major > 27 || (major == 27 && minor >= 3) => {
+            "System & App Protection Override"
+        }
+        Some((27, _)) => "Device Control and Data Access",
+        _ => "Accessibility",
+    }
+}
+
+/// (major, minor) of the running macOS, from `kern.osproductversion`.
+fn macos_version() -> Option<(u32, u32)> {
+    let mut buffer = [0u8; 32];
+    let mut length = buffer.len();
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"kern.osproductversion".as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            &mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let text = std::str::from_utf8(&buffer[..length]).ok()?.trim_end_matches('\0');
+    let mut parts = text.split('.').map(|part| part.parse::<u32>().ok());
+    Some((parts.next()??, parts.next().flatten().unwrap_or(0)))
+}
+
+#[cfg(test)]
+mod permission_name_tests {
+    use super::*;
+
+    #[test]
+    fn names_follow_the_macos_version() {
+        assert_eq!(permission_name_for(Some((26, 4))), "Accessibility");
+        assert_eq!(permission_name_for(Some((27, 0))), "Device Control and Data Access");
+        assert_eq!(permission_name_for(Some((27, 2))), "Device Control and Data Access");
+        assert_eq!(permission_name_for(Some((27, 3))), "System & App Protection Override");
+        assert_eq!(permission_name_for(Some((28, 0))), "System & App Protection Override");
+        assert_eq!(permission_name_for(None), "Accessibility");
+        assert!(macos_version().is_some_and(|(major, _)| major >= 13));
+    }
+}

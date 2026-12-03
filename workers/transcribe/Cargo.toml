@@ -1,0 +1,30 @@
+[package]
+name = "murmela-transcribe-worker"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+description = "Murmela's GPU speech-to-text helper: transcribe.cpp (ggml, Metal) in its own process"
+
+# Its own workspace and target directory: the helper is a separate program
+# (a GPU crash must not take the app with it), and transcribe.cpp's patched
+# ggml stays out of the app binary.
+[workspace]
+
+[[bin]]
+name = "murmela-transcribe-worker"
+path = "src/main.rs"
+
+[dependencies]
+# Pinned exactly; the version is also written to the bundle manifest and
+# THIRD_PARTY_NOTICES.md. Metal is its default backend on Apple targets.
+transcribe-cpp = { version = "=0.5.2", default-features = false, features = ["metal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = "debuginfo"

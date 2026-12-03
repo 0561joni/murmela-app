@@ -35,7 +35,14 @@ pub struct FeedbackDraft {
     pub email: Option<String>,
     /// The first name to thank in Settings → About, when the user agreed.
     pub credit_name: Option<String>,
+    /// The diagnostics report, when the user ticked "Include diagnostics"
+    /// and saw it (see diagnostics.rs).
+    #[serde(default)]
+    pub diagnostics: Option<String>,
 }
+
+/// Diagnostics are a page of text; anything longer is cut.
+const MAX_DIAGNOSTICS: usize = 20_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -151,7 +158,8 @@ pub fn set_insider_updates(db_path: &Path, enabled: bool) -> Result<FeedbackStat
     status(db_path)
 }
 
-/// What goes over the wire: the user's words plus version and plan, nothing else.
+/// What goes over the wire: the user's words plus version and plan, and the
+/// diagnostics only when the user chose to include them.
 fn payload(draft: &FeedbackDraft, app_version: &str, plan: &str) -> Result<serde_json::Value> {
     let message = draft.message.trim();
     if message.is_empty() {
@@ -177,13 +185,17 @@ fn payload(draft: &FeedbackDraft, app_version: &str, plan: &str) -> Result<serde
         .map(|name| name.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|name| !name.is_empty())
         .map(|name| name.chars().take(60).collect::<String>());
-    Ok(serde_json::json!({
+    let mut body = serde_json::json!({
         "message": message,
         "email": email,
         "creditName": credit_name,
         "appVersion": app_version,
         "plan": plan,
-    }))
+    });
+    if let Some(diagnostics) = draft.diagnostics.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+        body["diagnostics"] = serde_json::Value::String(diagnostics.chars().take(MAX_DIAGNOSTICS).collect());
+    }
+    Ok(body)
 }
 
 fn plan(db_path: &Path) -> &'static str {
@@ -249,7 +261,7 @@ mod tests {
     }
 
     fn draft(message: &str) -> FeedbackDraft {
-        FeedbackDraft { message: message.into(), email: None, credit_name: None }
+        FeedbackDraft { message: message.into(), email: None, credit_name: None, diagnostics: None }
     }
 
     fn state(sent: i64, dismissed: bool, days_ago: i64) -> State {
@@ -279,6 +291,7 @@ mod tests {
                 message: "  Please add Dutch.  ".into(),
                 email: Some(" ada@example.com ".into()),
                 credit_name: Some("  Ada   L. ".into()),
+                diagnostics: None,
             },
             "1.3.1",
             "Free",
@@ -299,6 +312,11 @@ mod tests {
         let bad_email = FeedbackDraft { email: Some("ada@example".into()), ..draft("hi") };
         assert!(payload(&bad_email, "1", "Free").is_err());
         let blank_email = FeedbackDraft { email: Some("  ".into()), ..draft("hi") };
+        // Diagnostics only when the user included them, and capped.
+        let with = FeedbackDraft { diagnostics: Some(format!(" Murmela diagnostics\n{}", "x".repeat(MAX_DIAGNOSTICS))), ..draft("hi") };
+        let sent = payload(&with, "1", "Free").unwrap()["diagnostics"].as_str().unwrap().to_string();
+        assert!(sent.starts_with("Murmela diagnostics") && sent.chars().count() == MAX_DIAGNOSTICS);
+        assert!(payload(&FeedbackDraft { diagnostics: Some("  ".into()), ..draft("hi") }, "1", "Free").unwrap().get("diagnostics").is_none());
         assert_eq!(payload(&blank_email, "1", "Free").unwrap()["email"], serde_json::Value::Null);
     }
 

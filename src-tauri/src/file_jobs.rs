@@ -166,7 +166,18 @@ pub struct FileTranscriptionController {
     /// pass sits in the overall progress, and what the status says.
     progress_window: Arc<Mutex<Option<ProgressWindow>>>,
     job_progress: Arc<Mutex<JobProgress>>,
+    /// The running job's admission. It is given up while the job's worker is
+    /// paused for a dictation (plan B8).
+    held_permit: Arc<Mutex<Option<crate::review_jobs::ProcessingPermit>>>,
+    /// Whether the running job's worker may pause for a dictation: not with
+    /// see `can_pause_for_dictation`.
+    may_step_aside: Arc<AtomicBool>,
 }
+
+/// How often a paused file job refreshes its status, well inside the
+/// watchdog's two minutes.
+const PAUSED_STATUS_EVERY: Duration = Duration::from_secs(20);
+const PAUSED_TEXT: &str = "Paused for a dictation…";
 
 /// For the running job: how the bar after preparing the audio is split
 /// between the text and identifying speakers, and the damped time left.
@@ -214,6 +225,8 @@ impl FileTranscriptionController {
             log_path,
             progress_window: Default::default(),
             job_progress: Default::default(),
+            held_permit: Default::default(),
+            may_step_aside: Default::default(),
         }
     }
 
@@ -445,7 +458,9 @@ impl FileTranscriptionController {
             self.maybe_spawn_next();
             return;
         }
-        let _processing_guard = permit.ok();
+        if let Ok(mut held) = self.held_permit.lock() {
+            *held = permit.ok();
+        }
         if let Some(state) = self.app.try_state::<crate::app_state::AppState>() {
             state.engine.release_resources();
         }
@@ -466,7 +481,9 @@ impl FileTranscriptionController {
             );
         }
 
-        drop(_processing_guard);
+        if let Ok(mut held) = self.held_permit.lock() {
+            drop(held.take());
+        }
         self.finish_run(&request.job_id);
         self.maybe_spawn_next();
     }
@@ -554,6 +571,10 @@ impl FileTranscriptionController {
         let vibevoice = resolved_model
             .as_ref()
             .is_some_and(|model| model.engine == "vibevoice-mlx");
+        self.may_step_aside.store(
+            resolved_model.as_ref().is_some_and(|model| can_pause_for_dictation(&model.engine)),
+            Ordering::SeqCst,
+        );
         if vibevoice {
             // VibeVoice needs about 14 GB; never let it compete with a loaded translation model.
             if let Some(state) = self.app.try_state::<crate::app_state::AppState>() {
@@ -1159,7 +1180,7 @@ impl FileTranscriptionController {
         request: &FileTranscriptionRequest,
         engine_request: EngineFileTranscriptionRequest,
         control: Arc<FileJobRunControl>,
-        started_at: Instant,
+        mut started_at: Instant,
         progress_plan: transcription_progress::Plan,
     ) -> Result<TranscriptResult> {
         let executable = std::env::current_exe()
@@ -1210,6 +1231,16 @@ impl FileTranscriptionController {
         let mut shown = 0.0_f32;
 
         loop {
+            if !control.is_cancelled()
+                && self.may_step_aside.load(Ordering::SeqCst)
+                && self.processing_queue.has_priority_waiter()
+            {
+                if let Some(paused) = self.step_aside(request, &child, &control)? {
+                    tracker.pause_for(paused);
+                    started_at += paused;
+                    last_decoder_activity = Instant::now();
+                }
+            }
             if control.is_cancelled() {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -1308,6 +1339,72 @@ impl FileTranscriptionController {
                 }
             }
         }
+    }
+
+    /// Lets a waiting dictation go first (plan B8). The worker and its GPU
+    /// helper are paused where they are (`SIGSTOP` to their process group),
+    /// the admission goes to the dictation, and the job queues again ahead of
+    /// other work. Its status stays fresh while it waits, so the watchdog does
+    /// not take the pause for a hang. Returns how long it was paused, or
+    /// `None` when it could not pause.
+    fn step_aside(
+        &self,
+        request: &FileTranscriptionRequest,
+        child: &crate::managed_process::ManagedChild,
+        control: &FileJobRunControl,
+    ) -> Result<Option<Duration>> {
+        let started = Instant::now();
+        let Some(permit) = self.held_permit.lock().ok().and_then(|mut held| held.take()) else {
+            return Ok(None);
+        };
+        if !child.signal(libc::SIGSTOP) {
+            if let Ok(mut held) = self.held_permit.lock() {
+                *held = Some(permit);
+            }
+            return Ok(None);
+        }
+        self.processing_queue.enqueue_resume(&request.job_id);
+        drop(permit);
+        self.log_job(&request.job_id, "paused", "a dictation goes first");
+        self.show_paused(request);
+        let admitted = loop {
+            match self
+                .processing_queue
+                .acquire_within(&request.job_id, &control.cancelled, PAUSED_STATUS_EVERY)
+            {
+                Ok(Some(permit)) => break Ok(permit),
+                Ok(None) => self.show_paused(request),
+                Err(error) => break Err(error),
+            }
+        };
+        // Continued even when cancelled, so the kill that follows is not
+        // left waiting on a stopped process.
+        child.signal(libc::SIGCONT);
+        let permit = admitted?;
+        if let Ok(mut held) = self.held_permit.lock() {
+            *held = Some(permit);
+        }
+        let paused = started.elapsed();
+        self.log_job(&request.job_id, "resumed", &format!("after {} ms", paused.as_millis()));
+        Ok(Some(paused))
+    }
+
+    /// Keeps the bar where it is and says why it stands still.
+    fn show_paused(&self, request: &FileTranscriptionRequest) {
+        let Some(current) = self.current_status(&request.job_id) else {
+            return;
+        };
+        let _ = self.update_status(
+            &request.job_id,
+            FileTranscriptionJobStage::Transcribing,
+            PAUSED_TEXT,
+            current.progress_percent,
+            current.processed_ms,
+            current.total_ms,
+            None,
+            None,
+            None,
+        );
     }
 
     /// `run_percent`: how far the worker run is (0–100), from its tracker.
@@ -1779,6 +1876,17 @@ fn resolve_model_id_for_job(
         PreviewSourceKind::QuickDictate => settings.quick_dictate_selected_model_id,
         PreviewSourceKind::FileUpload => settings.file_transcribe_selected_model_id,
     })
+}
+
+/// Engines whose file runs may pause for a dictation (plan B8): the GPU
+/// engines of about 1–2 GB, so a dictation's model fits beside the paused
+/// one. Not VibeVoice (about 14 GB) and not the CPU Qwen, whose 4.7 GB runs
+/// are kept one at a time by a lock file.
+fn can_pause_for_dictation(engine: &str) -> bool {
+    matches!(
+        engine,
+        crate::qwen_asr::QWEN_GGUF_ENGINE | crate::model_metadata::MOSS_GGUF_ENGINE | "whisper.cpp"
+    )
 }
 
 fn watchdog_expired(status: &FileTranscriptionStatusEvent, current_time_ms: i64) -> bool {

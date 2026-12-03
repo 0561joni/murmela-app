@@ -93,9 +93,15 @@ pub fn speakers_percent(expected_seconds: f32, elapsed: Duration) -> f32 {
 /// transcribed a file with the model (measured on an M3 Pro).
 fn default_speed(engine: &str) -> f32 {
     match engine {
-        "whisper.cpp" => 6.0,
+        // R4/D4: transcribe.cpp on the GPU, long-file real-time factor 0.036
+        // (whisper.cpp in-process: 0.068 with 6.0 here).
+        "whisper.cpp" => 11.0,
         "qwen3_asr_c" => 2.5,
+        // R4/D1: real-time factor 0.07 on the GPU, plus helper round trips.
+        crate::qwen_asr::QWEN_GGUF_ENGINE => 12.0,
         "vibevoice-mlx" => 1.7,
+        // R4/D5: real-time factor 0.065–0.10 on the GPU (M3 Pro).
+        crate::model_metadata::MOSS_GGUF_ENGINE => 10.0,
         _ => 2.0,
     }
 }
@@ -122,14 +128,17 @@ impl Plan {
         let model_bytes = model_size_bytes.max(0) as f32;
         let loading = WORKER_START_SECONDS
             + match engine {
-                "whisper.cpp" | "qwen3_asr_c" => model_bytes / MAPPED_LOAD_BYTES_PER_SECOND,
+                "whisper.cpp"
+                | "qwen3_asr_c"
+                | crate::qwen_asr::QWEN_GGUF_ENGINE
+                | crate::model_metadata::MOSS_GGUF_ENGINE => model_bytes / MAPPED_LOAD_BYTES_PER_SECOND,
                 "vibevoice-mlx" => PYTHON_START_SECONDS + model_bytes / MLX_LOAD_BYTES_PER_SECOND,
                 // MOSS loads its model inside the decoder run.
                 _ => PYTHON_START_SECONDS,
             };
         let finds_pauses = match engine {
             "whisper.cpp" => audio_ms > DIRECT_FILE_MAX_MS,
-            "qwen3_asr_c" => audio_ms > MAX_CHUNK_MS,
+            "qwen3_asr_c" | crate::qwen_asr::QWEN_GGUF_ENGINE => audio_ms > MAX_CHUNK_MS,
             _ => false,
         };
         let pauses = if finds_pauses {
@@ -142,7 +151,7 @@ impl Plan {
             .map(|speed| speed as f32)
             .unwrap_or_else(|| default_speed(engine));
         let transcribing = (audio_ms.max(1) as f32 / 1_000.0 / speed).max(1.0);
-        let chunked = engine == "vibevoice-mlx"
+        let chunked = matches!(engine, "vibevoice-mlx" | crate::model_metadata::MOSS_GGUF_ENGINE)
             && audio_ms
                 > crate::native_chunks::chunk_length_ms(crate::memory_pressure::installed_bytes());
         let matching = if chunked {
@@ -152,7 +161,7 @@ impl Plan {
         };
         Self::from_seconds(
             [loading, pauses, transcribing, matching],
-            matches!(engine, "whisper.cpp" | "qwen3_asr_c"),
+            matches!(engine, "whisper.cpp" | "qwen3_asr_c" | crate::qwen_asr::QWEN_GGUF_ENGINE),
         )
     }
 
@@ -229,6 +238,11 @@ impl Tracker {
 
     pub fn step(&self) -> Step {
         self.step
+    }
+
+    /// Leaves out time the worker was paused (a dictation went first).
+    pub fn pause_for(&mut self, paused: Duration) {
+        self.step_started += paused;
     }
 
     /// A step the worker reports out of order (a whisper retry finding pauses

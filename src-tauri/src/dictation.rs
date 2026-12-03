@@ -1,8 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -40,6 +39,11 @@ pub fn record_dictation_stats(
     }
 }
 
+/// Whether the text holds any letter or digit (any script).
+fn has_words(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
+}
+
 /// "blah blah blah" (any case, three or more, light punctuation): the one
 /// dictation that earns a wink instead of a plain "Pasted".
 fn is_blah_blah(text: &str) -> bool {
@@ -59,6 +63,65 @@ pub(crate) const DICTATION_CAPTURE_LIMIT_MS: u64 = 300_000;
 const DICTATION_LIMIT_WARNING_MS: u64 = 270_000;
 /// Long enough to read a result chip; short enough not to block the next dictation.
 const RESULT_CHIP_HOLD: Duration = Duration::from_millis(1800);
+/// How long the pill names a microphone that changed since the last dictation.
+const MICROPHONE_NOTICE_HOLD: Duration = Duration::from_millis(2500);
+const LAST_MICROPHONE_KEY: &str = "last_input_device";
+
+/// Secure Input can stay on for minutes, so the notice is shown once each
+/// time it is found on, not at every press while it lasts.
+static SECURE_INPUT_TOLD: Mutex<Option<Option<i32>>> = Mutex::new(None);
+
+/// `holder`: `None` when Secure Input is off, else the holding process (if
+/// known). True the first time it is found on, or on with another holder.
+fn should_tell_secure_input(holder: Option<Option<i32>>) -> bool {
+    let Ok(mut told) = SECURE_INPUT_TOLD.lock() else {
+        return holder.is_some();
+    };
+    match holder {
+        None => {
+            *told = None;
+            false
+        }
+        Some(pid) => told.replace(pid) != Some(pid),
+    }
+}
+const SECURE_INPUT_NOTICE_HOLD: Duration = Duration::from_millis(4000);
+
+/// "Secure Input in 1Password · Esc won't cancel": what stops working while
+/// an app holds Secure Input. 🌐 / Right ⌥ alone still arrive; key presses
+/// (Esc, the arrows, other shortcuts) do not.
+fn secure_input_notice(app: Option<&str>, arrows: bool) -> String {
+    let effect = if arrows { "Esc and 🌐+arrows won't work" } else { "Esc won't cancel" };
+    match app.map(str::trim).filter(|app| !app.is_empty()) {
+        Some(app) => {
+            let short: String = app.chars().take(20).collect();
+            let short = if short.chars().count() < app.chars().count() {
+                format!("{}…", short.trim_end())
+            } else {
+                short
+            };
+            format!("Secure Input in {short} · {effect}")
+        }
+        None => format!("Secure Input is on · {effect}"),
+    }
+}
+
+/// Whether to name the microphone: only when an earlier dictation used
+/// another one.
+fn microphone_changed(previous: Option<&str>, device: &str) -> bool {
+    previous.is_some_and(|previous| previous != device)
+}
+
+/// "Mic · AirPods Pro", shortened so the pill stays one line.
+fn microphone_notice(device: &str) -> String {
+    let name = device.trim();
+    let short: String = name.chars().take(32).collect();
+    if short.chars().count() < name.chars().count() {
+        format!("Mic · {}…", short.trim_end())
+    } else {
+        format!("Mic · {short}")
+    }
+}
 const ERROR_CHIP_HOLD: Duration = Duration::from_millis(3500);
 const NOTICE_CHIP_HOLD: Duration = Duration::from_millis(2200);
 
@@ -218,9 +281,12 @@ pub struct QuickDictationController {
     cancel_key: Arc<Mutex<()>>,
     // Text of the most recent shortcut dictation, kept for "Paste last dictation"
     // even after a later attempt fails or hears nothing.
-    last_output: Arc<Mutex<Option<String>>>,
+    /// The last dictation and when it was made ("Paste last", tray recents).
+    last_output: Arc<Mutex<Option<(String, Instant)>>>,
     cycle_pressed: Arc<AtomicBool>,
     live: Arc<Mutex<Option<LiveDictation>>>,
+    /// Live dictation behind the record button on the Dictate screen.
+    record_live: Arc<Mutex<Option<RecordButtonLive>>>,
     // Batch-model ASR admitted and loaded at press time (see `early_asr`).
     early: Arc<Mutex<Option<crate::early_asr::EarlyAsr>>>,
     recovery: Arc<Mutex<Option<LiveRecovery>>>,
@@ -236,6 +302,31 @@ pub struct QuickDictationController {
     /// When the one-key shortcut went down, for a press that may become
     /// push-to-talk; the dictation's start timing counts from here.
     key_down_at: Arc<Mutex<Option<std::time::Instant>>>,
+    /// A press that came while the previous dictation was still being
+    /// transcribed; it starts when that one is done.
+    queued_press: Arc<Mutex<Option<std::time::Instant>>>,
+    /// When the current recording started, for the double-Esc rule.
+    listening_since: Arc<Mutex<Option<std::time::Instant>>>,
+    /// The first Esc of a double press on a long recording.
+    first_esc: Arc<Mutex<Option<std::time::Instant>>>,
+}
+
+/// A press during transcription is kept this long at most.
+const QUEUED_PRESS_LIMIT: Duration = Duration::from_secs(30);
+/// Recordings longer than this need Esc twice to be discarded.
+const DOUBLE_ESC_AFTER: Duration = Duration::from_secs(10);
+/// The second Esc must follow the first within this window.
+const DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(1500);
+
+/// Whether this Esc discards the dictation: always for a short recording; for
+/// a long one only as the second press within `DOUBLE_ESC_WINDOW`.
+fn esc_discards(recording_for: Option<Duration>, previous_esc_ago: Option<Duration>) -> bool {
+    match recording_for {
+        Some(length) if length > DOUBLE_ESC_AFTER => {
+            previous_esc_ago.is_some_and(|ago| ago <= DOUBLE_ESC_WINDOW)
+        }
+        _ => true,
+    }
 }
 
 /// Runs one-key gestures in order on a worker thread, off the event tap.
@@ -331,7 +422,8 @@ impl crate::key_gesture::tap::Sink for GestureSink {
             })
             .unwrap_or(false);
         let suspended = self.is_suspended.lock().map(|value| *value).unwrap_or(true);
-        if likely && idle && !suspended {
+        // Never open the microphone from the lock screen or another user's session.
+        if likely && idle && !suspended && !crate::session_state::session_locked() {
             self.recording.arm();
         } else if !likely {
             self.recording.disarm();
@@ -345,6 +437,28 @@ struct LiveDictation {
     settings: AppSettings,
     vocabulary: Vec<vocabulary::VocabularyTerm>,
     handle: LiveHandle,
+    /// Cohere writing finished windows while the user speaks (plan D7b).
+    early_cohere: Option<crate::final_pass::EarlyPass>,
+}
+
+/// A record-button recording that Live dictation follows while it runs. The
+/// recording itself is the button's; past five minutes or after a helper
+/// failure the live text gives up and the file is transcribed at stop.
+struct RecordButtonLive {
+    live: LiveDictation,
+    /// Set when the live text gave up; the recording goes on.
+    gave_up: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    /// The stopped recording, once the button stopped it.
+    recording: Option<crate::audio_capture::RecordingResult>,
+}
+
+/// Where the Cohere final pass reads the dictation from.
+enum FinalPassAudio<'a> {
+    /// A live dictation: the session's audio and Cohere's early windows.
+    Live(&'a crate::live_pair::LiveSession, Option<&'a crate::final_pass::EarlyPass>),
+    /// A retried dictation, from its recording.
+    Recording(&'a str),
 }
 
 /// A streaming shortcut dictation on the live pair.
@@ -404,6 +518,7 @@ impl QuickDictationController {
             last_output: Default::default(),
             cycle_pressed: Default::default(),
             live: Default::default(),
+            record_live: Default::default(),
             early: Default::default(),
             recovery: Default::default(),
             engine,
@@ -422,6 +537,9 @@ impl QuickDictationController {
             language_combo: Default::default(),
             in_app: Default::default(),
             key_down_at: Default::default(),
+            queued_press: Default::default(),
+            listening_since: Default::default(),
+            first_esc: Default::default(),
         }
     }
 
@@ -450,7 +568,8 @@ impl QuickDictationController {
             // tap once it is granted.
             if !crate::insertion::accessibility_trusted() {
                 anyhow::bail!(
-                    "KEY_TAP_UNAVAILABLE: Allow Murmela under Privacy & Security → Accessibility to dictate with the 🌐 or Right ⌥ key."
+                    "KEY_TAP_UNAVAILABLE: Allow Murmela under Privacy & Security → {} to dictate with the 🌐 or Right ⌥ key.",
+                    crate::permissions::control_permission_name()
                 );
             }
             *tap = Some(KeyTap::start(GestureSink::new(self.clone()))?);
@@ -536,8 +655,9 @@ impl QuickDictationController {
         self.sync_live_pair_with(&settings);
     }
     fn sync_live_pair_with(&self, settings: &AppSettings) {
-        if settings.shortcut_dictation_selected_model_id.as_deref()
-            != Some(crate::live_pair::MODEL_ID)
+        let live = Some(crate::live_pair::MODEL_ID);
+        if settings.shortcut_dictation_selected_model_id.as_deref() != live
+            && settings.quick_dictate_selected_model_id.as_deref() != live
         {
             self.live_pair.configure(None);
             return;
@@ -731,8 +851,27 @@ impl QuickDictationController {
 
     fn begin_listening_inner(&self, in_app: bool, pressed: std::time::Instant) -> Result<()> {
         let _work = crate::shutdown::begin_work(true)?;
+        // The key tap and global shortcuts still fire on the lock screen and
+        // in a switched-away session; nothing may record there.
+        if !in_app && crate::session_state::session_locked() {
+            eprintln!("[dictation] shortcut ignored: the screen is locked or the session is inactive");
+            return Ok(());
+        }
         match self.status().state {
             QuickDictationState::Listening => return Ok(()),
+            QuickDictationState::Processing if !in_app => {
+                // Keep the press and start once the current text is in. A
+                // second press (a toggle shortcut) takes it back.
+                let mut queued = self
+                    .queued_press
+                    .lock()
+                    .map_err(|_| anyhow!("Dictation state unavailable"))?;
+                if queued.take().is_none() {
+                    *queued = Some(std::time::Instant::now());
+                    eprintln!("[dictation] press kept: starts when the current dictation is done");
+                }
+                return Ok(());
+            }
             QuickDictationState::Processing => {
                 return Err(anyhow!("Dictation is still transcribing."))
             }
@@ -852,6 +991,13 @@ impl QuickDictationController {
                 }),
                 ..Default::default()
             })?;
+        if let Ok(mut since) = self.listening_since.lock() {
+            *since = Some(std::time::Instant::now());
+        }
+        if let Ok(mut first) = self.first_esc.lock() {
+            *first = None;
+        }
+        self.announce_at_start(session.id.clone(), capture.active_input_device.clone());
         self.update_status(|status| {
             status.state = QuickDictationState::Listening;
             status.last_error_message = None;
@@ -882,6 +1028,8 @@ impl QuickDictationController {
                     let _ = controller.finish_dictation();
                 }
             });
+            // Cohere loads while the user speaks, ready for the final pass (plan D7).
+            crate::final_pass::prepare(&self.translation.models_dir(), &settings);
             let handle = match engine {
                 LiveEngine::Pair { config, language } => {
                     LiveHandle::Pair(crate::live_pair::start(
@@ -896,6 +1044,13 @@ impl QuickDictationController {
                     )?)
                 }
             };
+            let early_cohere = match &handle {
+                LiveHandle::Pair(pair) => crate::final_pass::start_early(
+                    &self.translation.models_dir(),
+                    &settings,
+                    Arc::new(pair.clone()),
+                ),
+            };
             *self
                 .live
                 .lock()
@@ -904,6 +1059,7 @@ impl QuickDictationController {
                 settings,
                 vocabulary: terms,
                 handle: handle.clone(),
+                early_cohere,
             });
             handle.activate();
         }
@@ -960,6 +1116,15 @@ impl QuickDictationController {
     }
 
     fn finish_dictation(&self) -> Result<()> {
+        // Released before a kept press could start (push-to-talk let go
+        // during the previous transcription): nothing to record.
+        if self.status().state != QuickDictationState::Listening {
+            if let Ok(mut queued) = self.queued_press.lock() {
+                if queued.take().is_some() {
+                    eprintln!("[dictation] kept press released before it started");
+                }
+            }
+        }
         let Ok(session) = self.translation.current() else {
             return Ok(());
         };
@@ -989,6 +1154,17 @@ impl QuickDictationController {
         let controller = self.clone();
         thread::spawn(move || {
             let _work = work;
+            controller.finish_and_report(generation, session);
+            drop(_work);
+            controller.start_queued_press();
+        });
+        Ok(())
+    }
+
+    /// Runs the finishing worker and reports a failure on the overlay.
+    fn finish_and_report(&self, generation: u64, session: crate::translation::DictationSession) {
+        let controller = self;
+        {
             if let Err(error) = controller.finish_dictation_worker(generation, session) {
                 if controller.poller_generation.load(Ordering::SeqCst) != generation {
                     return;
@@ -1009,8 +1185,21 @@ impl QuickDictationController {
                 }
                 let _ = controller.set_error_owned(error.to_string(), generation);
             }
-        });
-        Ok(())
+        }
+    }
+
+    /// Starts a press kept during the last transcription (see
+    /// `begin_listening_inner`), unless it was released or is too old.
+    fn start_queued_press(&self) {
+        let queued = self.queued_press.lock().ok().and_then(|mut queued| queued.take());
+        let Some(at) = queued else { return };
+        if at.elapsed() > QUEUED_PRESS_LIMIT {
+            return;
+        }
+        if let Err(error) = self.begin_listening_as(false, std::time::Instant::now()) {
+            eprintln!("[dictation] kept press could not start: {error:#}");
+            self.explain_rejected_press(&error);
+        }
     }
 
     fn finish_dictation_worker(
@@ -1090,48 +1279,106 @@ impl QuickDictationController {
             resolve_model_name(self.engine.as_ref(), &settings)?
         };
         let _permit;
+        // Set when the live pair failed and a batch engine stepped in.
+        let mut engine_notice: Option<String> = None;
         let corrected = if let Some(LiveDictation {
             handle: LiveHandle::Pair(handle),
             settings: live_settings,
             vocabulary: terms,
+            early_cohere,
             ..
         }) = &live
         {
-            let completed = match handle.finish(&recording.session_id, recording.sample_count) {
-                Ok(completed) => completed,
-                Err(error) => {
-                    let _ = self.translation.with_active(&session, || {
-                        *self
-                            .recovery
-                            .lock()
-                            .map_err(|_| anyhow!("Recovery unavailable"))? = Some(LiveRecovery {
-                            recording: recording.clone(),
-                            settings: live_settings.clone(),
-                            vocabulary: terms.clone(),
-                        });
-                        self.update_status(|status| status.can_retry_streaming = true)?;
-                        Ok(())
-                    });
-                    handle.cancel();
-                    return Err(error);
+            let finished = handle.finish(&recording.session_id, recording.sample_count);
+            // A failed or silent live result is not the end of the dictation
+            // when another installed engine can transcribe the recording.
+            let needs_fallback = match &finished {
+                Err(_) => true,
+                // Silence stays silent: Whisper would invent "Thank you."
+                Ok(done) => {
+                    done.text.trim().is_empty()
+                        && recording.duration_ms >= LIVE_EMPTY_FALLBACK_MS
+                        && recording_has_speech(std::path::Path::new(&recording.file_path))
                 }
             };
-            self.translation.ensure_active(&session)?;
-            // The helper holds no admission; translation still must not run
-            // beside another heavy job.
-            if session.mode != crate::translation::OutputMode::Original {
-                _permit = self.translation.acquire(&session)?;
-            }
-            vocabulary::correct_transcript_with_terms(
-                terms,
-                crate::live_pair::transcript(
-                    &session.id,
+            let fallback = needs_fallback
+                .then(|| batch_fallback_model(self.engine.as_ref()))
+                .flatten();
+            if let Some(model) = fallback {
+                match &finished {
+                    Err(error) => {
+                        eprintln!(
+                            "[dictation] live pair failed ({error:#}); transcribing with {}",
+                            model.model_name
+                        );
+                        handle.cancel();
+                    }
+                    Ok(_) => eprintln!(
+                        "[dictation] live pair heard nothing in {} ms; transcribing with {}",
+                        recording.duration_ms, model.model_name
+                    ),
+                }
+                self.translation.ensure_active(&session)?;
+                self.translation
+                    .phase(&session, "transcribing", "Transcribing")?;
+                let vocabulary_prompt = vocabulary::build_asr_prompt_from_db_path(&self.db_path)?;
+                let mut request = shortcut_asr_request(
+                    live_settings,
+                    vocabulary_prompt.as_ref(),
+                    recording.file_path.clone(),
+                );
+                request.selected_model_id = Some(model.id.clone());
+                let (permit, warm_worker) = self.translation.acquire_for_asr(&session)?;
+                _permit = permit;
+                let transcript =
+                    self.translation
+                        .transcribe(&session, request, &_permit, warm_worker)?;
+                engine_notice = Some(fallback_notice(&model));
+                vocabulary::correct_transcript_with_terms(terms, transcript)?
+            } else {
+                let completed = match finished {
+                    Ok(completed) => completed,
+                    Err(error) => {
+                        let _ = self.translation.with_active(&session, || {
+                            *self
+                                .recovery
+                                .lock()
+                                .map_err(|_| anyhow!("Recovery unavailable"))? = Some(LiveRecovery {
+                                recording: recording.clone(),
+                                settings: live_settings.clone(),
+                                vocabulary: terms.clone(),
+                            });
+                            self.update_status(|status| status.can_retry_streaming = true)?;
+                            Ok(())
+                        });
+                        handle.cancel();
+                        return Err(error);
+                    }
+                };
+                self.translation.ensure_active(&session)?;
+                // The helper holds no admission; translation still must not run
+                // beside another heavy job.
+                if session.mode != crate::translation::OutputMode::Original {
+                    _permit = self.translation.acquire(&session)?;
+                }
+                let text = self.cohere_final_text(
+                    live_settings,
+                    FinalPassAudio::Live(handle, early_cohere.as_ref()),
                     completed.text,
-                    recording.duration_ms,
-                    completed.language,
-                    completed.warning,
-                ),
-            )?
+                    completed.language.as_deref(),
+                    terms,
+                );
+                vocabulary::correct_transcript_with_terms(
+                    terms,
+                    crate::live_pair::transcript(
+                        &session.id,
+                        text,
+                        recording.duration_ms,
+                        completed.language,
+                        completed.warning,
+                    ),
+                )?
+            }
         } else {
             // The model was admitted and loaded at press time; take over the
             // worker (and anything already transcribed). If that preparation
@@ -1191,6 +1438,19 @@ impl QuickDictationController {
                 }
             }
         };
+        // Fillers and long stutters out, after vocabulary correction and
+        // before translation (plan E1).
+        let corrected = if settings.remove_fillers {
+            crate::text_cleanup::tidy_dictation(corrected)
+        } else {
+            corrected
+        };
+        // Paragraphs in long dictations (plan E6).
+        let corrected = if settings.paragraph_breaks {
+            crate::text_cleanup::paragraphs_for(corrected, recording.duration_ms)
+        } else {
+            corrected
+        };
 
         if self.poller_generation.load(Ordering::SeqCst) != generation {
             return Ok(());
@@ -1229,7 +1489,8 @@ impl QuickDictationController {
         } else {
             output.output_text.unwrap_or_default()
         };
-        if output_text.trim().is_empty() {
+        // Silence or noise can come back as a lone "." or "?": nothing to paste.
+        if !has_words(&output_text) {
             self.translation.with_active(&session, || {
                 self.update_status(|status| status.state = QuickDictationState::Idle)?;
                 self.desktop_shell
@@ -1238,7 +1499,7 @@ impl QuickDictationController {
             return Ok(());
         }
         if let Ok(mut last) = self.last_output.lock() {
-            *last = Some(output_text.clone());
+            *last = Some((output_text.clone(), Instant::now()));
         }
         self.translation.ensure_active(&session)?;
         if in_app {
@@ -1268,22 +1529,11 @@ impl QuickDictationController {
             record_dictation_stats(&self.app, &self.db_path, &output_text, recording.duration_ms);
             return Ok(());
         }
-        if !translated && session.save_history {
-            saved_transcript_id = self
-                .translation
-                .with_active(&session, || {
-                    storage::save_quick_dictation_transcript(
-                        &self.db_path,
-                        &corrected,
-                        recording.duration_ms,
-                    )
-                })
-                .ok()
-                .map(|s| s.id);
-        }
-
-        let insert_report = match self.perform_insertion_on_main_thread(
-            output_text.clone(),
+        // History is written after the paste, so the text reaches the app
+        // first; a reset after the paste still keeps the entry.
+        // The pasted text may end with a space (plan E7); History keeps it without.
+        let insert_report = match self.perform_insertion(
+            crate::text_cleanup::with_trailing_space(&output_text, settings.trailing_space),
             settings.insert_behavior,
             generation,
             &session,
@@ -1322,14 +1572,7 @@ impl QuickDictationController {
         let insert_outcome = insert_report.outcome;
         let insert_outcome_is_pasted = matches!(insert_outcome, InsertionOutcome::Pasted);
 
-        if self.poller_generation.load(Ordering::SeqCst) != generation {
-            return Ok(());
-        }
-        if saved_transcript_id.is_none()
-            && !translated
-            && session.save_history
-            && matches!(insert_outcome, InsertionOutcome::ClipboardOnly)
-        {
+        if saved_transcript_id.is_none() && !translated && session.save_history {
             saved_transcript_id = self
                 .translation
                 .with_active(&session, || {
@@ -1341,6 +1584,9 @@ impl QuickDictationController {
                 })
                 .ok()
                 .map(|s| s.id);
+        }
+        if self.poller_generation.load(Ordering::SeqCst) != generation {
+            return Ok(());
         }
 
         let next_state = match insert_outcome {
@@ -1362,7 +1608,7 @@ impl QuickDictationController {
                 status.last_insert_outcome = Some(insert_outcome);
                 status.last_insert_warning = insert_report
                     .warning
-                    .map(|warning| warning.message().to_string())
+                    .map(|warning| warning.message())
                     .or_else(|| fallback_warning.clone());
                 status.last_duration_ms = Some(recording.duration_ms);
             })
@@ -1378,6 +1624,7 @@ impl QuickDictationController {
                     status_text: insert_report
                         .warning
                         .map(|warning| warning.overlay_label().to_string())
+                        .or_else(|| engine_notice.clone())
                         .or_else(|| {
                             fallback_warning
                                 .as_ref()
@@ -1405,55 +1652,230 @@ impl QuickDictationController {
         Ok(())
     }
 
-    fn perform_insertion_on_main_thread(
+    /// Pastes on the dictation's worker thread. It used to run on the main
+    /// thread, which froze Murmela's interface for every paste and made a
+    /// paste into Murmela's own window insert the old clipboard: the ⌘V could
+    /// only be handled after the clipboard had been restored.
+    /// Live dictation's final text: Cohere's rewrite when it is installed,
+    /// on and plausible, else Parakeet's (plan D7).
+    /// Starts Live dictation on the record button's recording when it is the
+    /// button's engine. Words then stream to the pill and the Dictate screen
+    /// as for the shortcut. Returns whether it started.
+    pub fn start_record_button_live(&self, session: &crate::translation::DictationSession) -> Result<bool> {
+        self.cancel_record_button_live();
+        let settings = storage::get_settings_from_db_path(&self.db_path)?;
+        if settings.quick_dictate_selected_model_id.as_deref() != Some(crate::live_pair::MODEL_ID) {
+            return Ok(false);
+        }
+        let models_dir = self.translation.models_dir();
+        let config = crate::live_pair::config_for(&self.app, &models_dir, &settings)?;
+        let language = crate::live_pair::source_language(&settings)?;
+        let terms = vocabulary::list_vocabulary_terms_from_db_path(&self.db_path)?;
+        // Not `live_tap`: that would end the button's recording at five minutes.
+        let tap = self.recording_controller.observe_tap()?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let gave_up = Arc::new(AtomicBool::new(false));
+        let stop = {
+            let cancelled = cancelled.clone();
+            let gave_up = gave_up.clone();
+            let shell = self.desktop_shell.clone();
+            let id = session.id.clone();
+            Arc::new(move || {
+                gave_up.store(true, Ordering::SeqCst);
+                cancelled.store(true, Ordering::SeqCst);
+                shell.drop_stream(&id);
+            })
+        };
+        crate::final_pass::prepare(&models_dir, &settings);
+        let handle = crate::live_pair::start(
+            session.id.clone(),
+            tap,
+            cancelled.clone(),
+            self.live_pair.clone(),
+            config,
+            self.desktop_shell.clone(),
+            language,
+            stop,
+        )?;
+        let early_cohere = crate::final_pass::start_early(&models_dir, &settings, Arc::new(handle.clone()));
+        *self
+            .record_live
+            .lock()
+            .map_err(|_| anyhow!("Live dictation state unavailable"))? = Some(RecordButtonLive {
+            live: LiveDictation {
+                session_id: session.id.clone(),
+                settings,
+                vocabulary: terms,
+                handle: LiveHandle::Pair(handle.clone()),
+                early_cohere,
+            },
+            gave_up,
+            cancelled,
+            recording: None,
+        });
+        handle.activate();
+        Ok(true)
+    }
+
+    /// Hands the stopped recording to the record button's live session.
+    pub fn record_button_stopped(&self, recording: &crate::audio_capture::RecordingResult) {
+        if let Ok(mut live) = self.record_live.lock() {
+            if let Some(live) = live.as_mut() {
+                live.recording = Some(recording.clone());
+            }
+        }
+    }
+
+    pub fn cancel_record_button_live(&self) {
+        let taken = self.record_live.lock().ok().and_then(|mut live| live.take());
+        if let Some(live) = taken {
+            live.cancelled.store(true, Ordering::SeqCst);
+            if let Some(early) = &live.live.early_cohere {
+                early.stop();
+            }
+        }
+    }
+
+    /// The record button's text from Live dictation (and Cohere), with the
+    /// Dictionary applied. `None` when there was no live session for this
+    /// dictation, or it gave up: the caller transcribes the file instead.
+    pub fn finish_record_button_live(
+        &self,
+        session: &crate::translation::DictationSession,
+    ) -> Option<crate::asr::TranscriptResult> {
+        let taken = self.record_live.lock().ok().and_then(|mut live| {
+            live.as_ref()
+                .is_some_and(|live| live.live.session_id == session.id)
+                .then(|| live.take())
+                .flatten()
+        })?;
+        let LiveHandle::Pair(handle) = &taken.live.handle;
+        let give_up = |why: &str| {
+            eprintln!("[record-button] live dictation {why}; transcribing the recording");
+            taken.cancelled.store(true, Ordering::SeqCst);
+            if let Some(early) = &taken.live.early_cohere {
+                early.stop();
+            }
+            None
+        };
+        let Some(recording) = taken.recording.clone() else {
+            return give_up("has no stopped recording");
+        };
+        if taken.gave_up.load(Ordering::SeqCst) {
+            return give_up("stopped early (five-minute limit or a helper failure)");
+        }
+        let completed = match handle.finish(&recording.session_id, recording.sample_count) {
+            Ok(done) => done,
+            Err(error) => return give_up(&format!("failed ({error:#})")),
+        };
+        // Silence stays silent, but speech the live pair missed goes to a file engine.
+        if completed.text.trim().is_empty()
+            && recording.duration_ms >= LIVE_EMPTY_FALLBACK_MS
+            && recording_has_speech(std::path::Path::new(&recording.file_path))
+        {
+            return give_up("heard nothing");
+        }
+        let live = &taken.live;
+        let text = self.cohere_final_text(
+            &live.settings,
+            FinalPassAudio::Live(handle, live.early_cohere.as_ref()),
+            completed.text,
+            completed.language.as_deref(),
+            &live.vocabulary,
+        );
+        vocabulary::correct_transcript_with_terms(
+            &live.vocabulary,
+            crate::live_pair::transcript(
+                &session.id,
+                text,
+                recording.duration_ms,
+                completed.language,
+                completed.warning,
+            ),
+        )
+        .inspect_err(|error| eprintln!("[record-button] Dictionary correction failed: {error:#}"))
+        .ok()
+    }
+
+    fn cohere_final_text(
+        &self,
+        settings: &crate::settings::AppSettings,
+        audio: FinalPassAudio<'_>,
+        parakeet_text: String,
+        language: Option<&str>,
+        terms: &[vocabulary::VocabularyTerm],
+    ) -> String {
+        let early = match audio {
+            FinalPassAudio::Live(_, early) => early,
+            FinalPassAudio::Recording(_) => None,
+        };
+        let finish_early = || {
+            // Frees the GPU now rather than when the dictation is dropped.
+            if let Some(early) = early {
+                early.stop();
+            }
+        };
+        if !settings.live_pair_final_pass || parakeet_text.trim().is_empty() {
+            finish_early();
+            return parakeet_text;
+        }
+        let models_dir = self.translation.models_dir();
+        if crate::model_downloads::installed_cohere_path(&models_dir).is_none() {
+            finish_early();
+            return parakeet_text;
+        }
+        let samples = match audio {
+            // The audio the live pair heard, which the early windows were cut from.
+            FinalPassAudio::Live(session, _) => session.samples(),
+            FinalPassAudio::Recording(path) => match crate::audio_preprocess::decode_wav_file(std::path::Path::new(path)) {
+                Ok(audio) => audio.samples,
+                Err(error) => {
+                    eprintln!("[final-pass] recording unreadable, kept Parakeet: {error:#}");
+                    return parakeet_text;
+                }
+            },
+        };
+        match crate::final_pass::final_text(&models_dir, settings, &samples, &parakeet_text, language, early) {
+            Some(cohere) => {
+                // Cohere knows no vocabulary: a term only Parakeet heard right
+                // is taken from its text.
+                let language = language.map(|code| code.split(['-', '_']).next().unwrap_or(code));
+                let (text, rescued) = vocabulary::rescue_terms(&cohere, &parakeet_text, terms, language);
+                if !rescued.is_empty() {
+                    eprintln!("[final-pass] {} Dictionary terms taken from the live text", rescued.len());
+                }
+                text
+            }
+            None => parakeet_text,
+        }
+    }
+
+    fn perform_insertion(
         &self,
         text: String,
         behavior: crate::settings::InsertBehavior,
         generation: u64,
         session: &crate::translation::DictationSession,
     ) -> Result<InsertionReport> {
-        let app = self.app.clone();
-        let desktop_shell = self.desktop_shell.clone();
         let paste_target = self
             .paste_target
             .lock()
             .ok()
             .and_then(|target| target.clone());
-        let (response_tx, response_rx) = mpsc::channel();
-        let active_generation = self.poller_generation.clone();
-        let service = self.translation.clone();
-        let session = session.clone();
-        let canceled = session.cancelled.clone();
-        self.app.run_on_main_thread(move || {
+        let is_current = || -> Result<()> {
             if crate::shutdown::is_shutting_down()
-                || active_generation.load(Ordering::SeqCst) != generation
-                || service.ensure_active(&session).is_err()
+                || self.poller_generation.load(Ordering::SeqCst) != generation
             {
-                let _ = response_tx.send(Err("Dictation was reset.".to_string()));
-                return;
+                return Err(anyhow!("Dictation was reset."));
             }
-            if let Err(error) = service.with_active(&session, || {
-                desktop_shell.set_overlay_payload(DictationOverlayPayload::default())
-            }) {
-                let _ = response_tx.send(Err(error.to_string()));
-                return;
-            }
-            let result =
-                crate::insertion::insert_text(&app, &text, behavior, paste_target.as_ref(), || {
-                    if active_generation.load(Ordering::SeqCst) != generation {
-                        return Err(anyhow!("Dictation was reset."));
-                    }
-                    service.ensure_active(&session)
-                })
-                .map_err(|error| error.to_string());
-            let _ = response_tx.send(result);
+            self.translation.ensure_active(session)
+        };
+        is_current()?;
+        self.translation.with_active(session, || {
+            self.desktop_shell
+                .set_overlay_payload(DictationOverlayPayload::default())
         })?;
-
-        response_rx
-            .recv_timeout(Duration::from_secs(5))
-            .inspect_err(|_| canceled.store(true, Ordering::SeqCst))
-            .map_err(|_| anyhow!("timed out while inserting shortcut dictation"))?
-            .map_err(anyhow::Error::msg)
+        crate::insertion::insert_text(&self.app, &text, behavior, paste_target.as_ref(), is_current)
     }
 
     /// Explicit recovery returns text for the user to copy. It never uses the
@@ -1532,16 +1954,33 @@ impl QuickDictationController {
                 if session.mode != crate::translation::OutputMode::Original {
                     _permit = self.translation.acquire(&session)?;
                 }
+                let text = self.cohere_final_text(
+                    &recovery.settings,
+                    FinalPassAudio::Recording(&recovery.recording.file_path),
+                    completion.text,
+                    completion.language.as_deref(),
+                    &recovery.vocabulary,
+                );
                 vocabulary::correct_transcript_with_terms(
                     &recovery.vocabulary,
                     crate::live_pair::transcript(
                         &session.id,
-                        completion.text,
+                        text,
                         recovery.recording.duration_ms,
                         completion.language,
                         completion.warning,
                     ),
                 )?
+            };
+            let source = if recovery.settings.remove_fillers {
+                crate::text_cleanup::tidy_dictation(source)
+            } else {
+                source
+            };
+            let source = if recovery.settings.paragraph_breaks {
+                crate::text_cleanup::paragraphs_for(source, recovery.recording.duration_ms)
+            } else {
+                source
             };
             let output =
                 self.translation
@@ -1854,11 +2293,37 @@ impl QuickDictationController {
     /// Cancels a listening or transcribing shortcut dictation. Nothing is
     /// pasted, and the overlay confirms it.
     pub fn cancel_active(&self) -> Result<()> {
+        let state = self.status().state;
         if !matches!(
-            self.status().state,
+            state,
             QuickDictationState::Listening | QuickDictationState::Processing
         ) {
             return Ok(());
+        }
+        // A stray Esc must not throw away a long dictation: past 10 s it
+        // takes a second Esc within 1.5 s.
+        let now = std::time::Instant::now();
+        let recording_for = self
+            .listening_since
+            .lock()
+            .ok()
+            .and_then(|since| since.map(|since| now.saturating_duration_since(since)));
+        {
+            let mut first = self
+                .first_esc
+                .lock()
+                .map_err(|_| anyhow!("Dictation state unavailable"))?;
+            let previous_ago = first.map(|at| now.saturating_duration_since(at));
+            if !esc_discards(recording_for, previous_ago) {
+                *first = Some(now);
+                drop(first);
+                self.hint_second_esc(state);
+                return Ok(());
+            }
+            *first = None;
+        }
+        if let Ok(mut queued) = self.queued_press.lock() {
+            *queued = None;
         }
         self.translation.cancel();
         if let Some(live) = self.live.lock().ok().and_then(|mut live| live.take()) {
@@ -1884,6 +2349,31 @@ impl QuickDictationController {
 
     /// Explains a shortcut press that could not start a dictation, unless the
     /// failure already showed its own error chip.
+    /// Shows "Press Esc again to discard" for the double-Esc window.
+    fn hint_second_esc(&self, state: QuickDictationState) {
+        let Ok(session) = self.translation.current() else { return };
+        const HINT: &str = "Press Esc again to discard";
+        if state == QuickDictationState::Listening {
+            let _ = self.desktop_shell.set_listening_notice(&session.id, HINT);
+            let shell = self.desktop_shell.clone();
+            let first_esc = self.first_esc.clone();
+            thread::spawn(move || {
+                thread::sleep(DOUBLE_ESC_WINDOW);
+                // Gone unless a newer first Esc started another window.
+                let expired = first_esc.lock().ok().is_some_and(|first| {
+                    first.is_none_or(|at| at.elapsed() >= DOUBLE_ESC_WINDOW)
+                });
+                if expired {
+                    let _ = shell.clear_listening_notice(&session.id);
+                }
+            });
+        } else {
+            let _ = self
+                .desktop_shell
+                .processing_for_session(&session.id, HINT, false);
+        }
+    }
+
     fn explain_rejected_press(&self, error: &anyhow::Error) {
         let state = self.status().state;
         if state == QuickDictationState::Error {
@@ -1906,7 +2396,7 @@ impl QuickDictationController {
         self.last_output
             .lock()
             .ok()
-            .and_then(|last| last.clone())
+            .and_then(|last| last.as_ref().map(|(text, _)| text.clone()))
             .filter(|text| !text.trim().is_empty())
             .or_else(|| {
                 storage::recent_quick_dictations(&self.db_path, 1)
@@ -1938,23 +2428,17 @@ impl QuickDictationController {
         let settings = storage::get_settings_from_db_path(&self.db_path)?;
         crate::insertion::wait_for_modifier_release(Duration::from_millis(1500));
         let target = detect_frontmost_paste_target();
-        let app = self.app.clone();
-        let (response_tx, response_rx) = mpsc::channel();
-        self.app.run_on_main_thread(move || {
-            let result = crate::insertion::insert_text(
-                &app,
-                &text,
-                settings.insert_behavior,
-                target.as_ref(),
-                || Ok(()),
-            )
-            .map_err(|error| error.to_string());
-            let _ = response_tx.send(result);
-        })?;
-        let report = response_rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| anyhow!("timed out while pasting the last dictation"))?
-            .map_err(anyhow::Error::msg)?;
+        // Both callers (its shortcut and the menu bar item) run this on their
+        // own thread; the paste must not run on the main thread (see
+        // `perform_insertion`).
+        let text = crate::text_cleanup::with_trailing_space(&text, settings.trailing_space);
+        let report = crate::insertion::insert_text(
+            &self.app,
+            &text,
+            settings.insert_behavior,
+            target.as_ref(),
+            || Ok(()),
+        )?;
         let (phase, label) = match (report.outcome, report.warning) {
             (InsertionOutcome::Pasted, _) => (OverlayPhase::Inserted, "Pasted last dictation"),
             (InsertionOutcome::ClipboardOnly, Some(warning)) => {
@@ -2003,11 +2487,74 @@ impl QuickDictationController {
             Vec::new()
         };
         if recents.is_empty() {
-            if let Some(text) = self.last_output.lock().ok().and_then(|last| last.clone()) {
+            if let Some(text) = self
+                .last_output
+                .lock()
+                .ok()
+                .and_then(|last| last.as_ref().map(|(text, _)| text.clone()))
+            {
                 recents.push(("last".into(), text));
             }
         }
         self.desktop_shell.set_tray_recents(recents);
+    }
+
+    /// Short notices in place of "Listening" at the start of a dictation, one
+    /// after the other:
+    /// - Secure Input is on, so Esc and 🌐+arrows will not reach Murmela (once
+    ///   per app holding it, per launch);
+    /// - the microphone is not the one used last time ("Mic · AirPods Pro"),
+    ///   so a dictation into the wrong microphone is noticed at once. The first
+    ///   dictation ever says nothing.
+    fn announce_at_start(&self, session_id: String, device: Option<String>) {
+        let db_path = self.db_path.clone();
+        let shell = self.desktop_shell.clone();
+        let arrows = self.language_combo.load(Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let mut notices: Vec<(String, Duration)> = Vec::new();
+            let secure = crate::session_state::secure_input();
+            if let Some(secure) = &secure {
+                eprintln!("[dictation] Secure Input is on: {secure:?}");
+            }
+            if should_tell_secure_input(secure.as_ref().map(|secure| secure.pid)) {
+                if let Some(secure) = secure {
+                    notices.push((secure_input_notice(secure.app.as_deref(), arrows), SECURE_INPUT_NOTICE_HOLD));
+                }
+            }
+            if let Some(device) = device {
+                let previous = storage::get_app_value(&db_path, LAST_MICROPHONE_KEY).ok().flatten();
+                if previous.as_deref() != Some(device.as_str()) {
+                    if let Err(error) = storage::set_app_value(&db_path, LAST_MICROPHONE_KEY, &device) {
+                        eprintln!("[dictation] could not remember the microphone: {error:#}");
+                    }
+                }
+                if microphone_changed(previous.as_deref(), &device) {
+                    notices.push((microphone_notice(&device), MICROPHONE_NOTICE_HOLD));
+                }
+            }
+            for (notice, hold) in notices {
+                if shell.set_listening_notice(&session_id, &notice).is_err() {
+                    return;
+                }
+                std::thread::sleep(hold);
+                let _ = shell.clear_listening_notice_if(&session_id, &notice);
+            }
+        });
+    }
+
+    /// Forgets the in-memory last dictation once it is older than the
+    /// Library keeps dictations.
+    pub fn forget_last_dictation_older_than(&self, age: Duration) {
+        let forgot = match self.last_output.lock() {
+            Ok(mut last) if last.as_ref().is_some_and(|(_, at)| at.elapsed() >= age) => {
+                *last = None;
+                true
+            }
+            _ => false,
+        };
+        if forgot {
+            self.refresh_tray_recents();
+        }
     }
 
     /// Forgets the in-memory last dictation, e.g. after history was deleted.
@@ -2073,6 +2620,53 @@ impl QuickDictationController {
     }
 }
 
+/// A live result this long with no words is retried with a batch engine when
+/// the recording holds speech; shorter presses are usually just silence.
+const LIVE_EMPTY_FALLBACK_MS: i64 = 1_500;
+
+/// Whether the saved recording has a frame loud enough to be speech
+/// (`sound::speech_started` over the whole file). Unreadable files count as
+/// silent.
+fn recording_has_speech(path: &std::path::Path) -> bool {
+    crate::audio_preprocess::decode_wav_file(path)
+        .map(|audio| crate::sound::speech_started(&audio.samples, audio.sample_rate_hz, audio.channels))
+        .unwrap_or(false)
+}
+
+/// The installed engine that steps in when the live pair fails: Qwen3-ASR
+/// (the GPU build first), else Whisper. None when neither can run shortcut dictation.
+pub fn batch_fallback_model(engine: &dyn TranscriptionEngine) -> Option<crate::asr::InstalledModel> {
+    let models = engine.list_models().ok()?;
+    pick_batch_fallback(&models)
+}
+
+fn pick_batch_fallback(models: &[crate::asr::InstalledModel]) -> Option<crate::asr::InstalledModel> {
+    let rank = |model: &crate::asr::InstalledModel| match model.engine.as_str() {
+        crate::qwen_asr::QWEN_GGUF_ENGINE => Some(0),
+        "qwen3_asr_c" => Some(1),
+        "whisper.cpp" => Some(2),
+        _ => None,
+    };
+    models
+        .iter()
+        .filter(|model| {
+            rank(model).is_some()
+                && storage::selection_usable(
+                    models,
+                    Some(&model.id),
+                    crate::model_metadata::ModelUseContext::ShortcutDictation,
+                )
+        })
+        .min_by_key(|model| rank(model))
+        .cloned()
+}
+
+/// Overlay line when a batch engine stood in for the live pair.
+fn fallback_notice(model: &crate::asr::InstalledModel) -> String {
+    let name = if model.engine.starts_with("qwen3_asr") { "Qwen" } else { "Whisper" };
+    format!("Live engine failed · used {name}")
+}
+
 /// The batch ASR request for a shortcut dictation.
 fn shortcut_asr_request(
     settings: &AppSettings,
@@ -2123,6 +2717,50 @@ fn resolve_model_name(
 }
 
 #[cfg(test)]
+mod microphone_notice_tests {
+    use super::*;
+
+    #[test]
+    fn secure_input_names_the_app_and_what_stops_working() {
+        assert_eq!(secure_input_notice(Some("1Password"), false), "Secure Input in 1Password · Esc won't cancel");
+        assert_eq!(
+            secure_input_notice(Some("Terminal"), true),
+            "Secure Input in Terminal · Esc and 🌐+arrows won't work"
+        );
+        assert_eq!(secure_input_notice(None, false), "Secure Input is on · Esc won't cancel");
+        assert_eq!(
+            secure_input_notice(Some("A Very Long Password Manager Name"), false),
+            "Secure Input in A Very Long Password… · Esc won't cancel"
+        );
+    }
+
+    #[test]
+    fn secure_input_is_told_once_each_time_it_comes_on() {
+        assert!(!should_tell_secure_input(None));
+        assert!(should_tell_secure_input(Some(Some(41))), "found on");
+        assert!(!should_tell_secure_input(Some(Some(41))), "still on: no repeat");
+        assert!(should_tell_secure_input(Some(Some(77))), "another app holds it");
+        assert!(!should_tell_secure_input(None), "off again");
+        assert!(should_tell_secure_input(Some(Some(77))), "on again: told again");
+        assert!(should_tell_secure_input(Some(None)), "holder unknown");
+        assert!(!should_tell_secure_input(Some(None)));
+        let _ = should_tell_secure_input(None);
+    }
+
+    #[test]
+    fn the_microphone_is_named_only_when_it_changed() {
+        assert!(!microphone_changed(None, "MacBook Pro Microphone"));
+        assert!(!microphone_changed(Some("AirPods Pro"), "AirPods Pro"));
+        assert!(microphone_changed(Some("MacBook Pro Microphone"), "AirPods Pro"));
+        assert_eq!(microphone_notice(" AirPods Pro "), "Mic · AirPods Pro");
+        assert_eq!(
+            microphone_notice("Scarlett 2i2 USB Audio Interface 4th Gen Input"),
+            "Mic · Scarlett 2i2 USB Audio Interface…"
+        );
+    }
+}
+
+#[cfg(test)]
 mod translation_shortcut_tests {
     use super::*;
     #[test]
@@ -2153,6 +2791,92 @@ mod translation_shortcut_tests {
         );
         assert!(Shortcut::from_str(CANCEL_SHORTCUT).is_ok());
     }
+    fn installed(id: &str, engine: &str) -> crate::asr::InstalledModel {
+        crate::asr::InstalledModel {
+            id: id.into(),
+            engine: engine.into(),
+            model_name: id.into(),
+            variant: String::new(),
+            local_path: String::new(),
+            size_bytes: 0,
+            is_default: false,
+            profile: crate::settings::ModelProfile::Fast,
+            capabilities: crate::model_metadata::capabilities_for_model(id, engine),
+        }
+    }
+
+    #[test]
+    fn a_failed_live_dictation_falls_back_to_qwen_then_whisper() {
+        let live = installed(crate::live_pair::MODEL_ID, crate::live_pair::ENGINE);
+        let whisper = installed("ggml-large-v3-turbo-q5_0-bin", "whisper.cpp");
+        let qwen = installed(crate::qwen_asr::QWEN_MODEL_ID, "qwen3_asr_c");
+        let pick = |models: Vec<crate::asr::InstalledModel>| pick_batch_fallback(&models).map(|m| m.engine);
+        assert_eq!(pick(vec![live.clone(), whisper.clone(), qwen.clone()]).as_deref(), Some("qwen3_asr_c"));
+        let gguf = installed(crate::qwen_asr::QWEN_GGUF_MODEL_ID, crate::qwen_asr::QWEN_GGUF_ENGINE);
+        assert_eq!(
+            pick(vec![live.clone(), whisper.clone(), qwen.clone(), gguf.clone()]).as_deref(),
+            Some(crate::qwen_asr::QWEN_GGUF_ENGINE),
+            "the GPU build is the fastest stand-in"
+        );
+        assert_eq!(fallback_notice(&gguf), "Live engine failed · used Qwen");
+        assert_eq!(pick(vec![live.clone(), whisper.clone()]).as_deref(), Some("whisper.cpp"));
+        assert_eq!(pick(vec![live.clone()]), None, "nothing to fall back to: manual retry");
+        assert_eq!(fallback_notice(&qwen), "Live engine failed · used Qwen");
+        assert_eq!(fallback_notice(&whisper), "Live engine failed · used Whisper");
+    }
+
+    #[test]
+    fn an_empty_live_result_falls_back_only_when_the_recording_holds_speech() {
+        let dir = std::env::temp_dir().join(format!("murmela-speech-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, level: f32| {
+            let path = dir.join(name);
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+            for i in 0..32_000 {
+                let hiss = ((i * 7919) % 200) as f32 / 100_000.0 - 0.001;
+                let voice = if (12_000..20_000).contains(&i) {
+                    level * (i as f32 * 0.05).sin()
+                } else {
+                    0.0
+                };
+                writer.write_sample(hiss + voice).unwrap();
+            }
+            writer.finalize().unwrap();
+            path
+        };
+        assert!(!recording_has_speech(&write("silent.wav", 0.0)));
+        assert!(recording_has_speech(&write("spoken.wav", 0.1)));
+        assert!(!recording_has_speech(&dir.join("missing.wav")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_recording_needs_two_escapes_close_together() {
+        let s = Duration::from_secs;
+        let ms = Duration::from_millis;
+        assert!(esc_discards(None, None), "no recording start known");
+        assert!(esc_discards(Some(s(4)), None), "short recording: one Esc");
+        assert!(!esc_discards(Some(s(30)), None), "long: the first Esc only warns");
+        assert!(esc_discards(Some(s(30)), Some(ms(700))), "second Esc in time");
+        assert!(!esc_discards(Some(s(30)), Some(ms(2500))), "too late: warns again");
+    }
+
+    #[test]
+    fn punctuation_alone_is_not_a_dictation() {
+        for empty in ["", "  ", ".", "?", "…", "!!", " - ", "。"] {
+            assert!(!has_words(empty), "{empty:?}");
+        }
+        for kept in ["5", "ok.", "Ja", "日本", "€5"] {
+            assert!(has_words(kept), "{kept:?}");
+        }
+    }
+
     #[test]
     fn only_blah_blah_blah_earns_the_wink() {
         assert!(is_blah_blah("Blah blah blah."));

@@ -1,23 +1,71 @@
 use std::ffi::c_void;
 use std::process::Command;
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
-use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use crate::settings::InsertBehavior;
 
 mod clipboard_restore;
+mod key_codes;
+pub mod paste_receipt;
 
-use clipboard_restore::ClipboardSnapshot;
+use clipboard_restore::{ClipboardSnapshot, Promise, WrittenClip};
+pub use key_codes::watch_keyboard_layout;
 
 const KCG_HID_EVENT_TAP: u32 = 0;
 const KCG_EVENT_FLAG_MASK_COMMAND: u64 = 1 << 20;
-const MACOS_KEYCODE_C: u16 = 0x08;
-const MACOS_KEYCODE_V: u16 = 0x09;
+
+/// Time between writing the clipboard and posting ⌘V. The write is
+/// synchronous in this process; the wait only covers apps that read the
+/// clipboard lazily. Handy ships 60 ms.
+const PRE_PASTE_WAIT: Duration = Duration::from_millis(50);
+/// How long the target app gets to read the pasted text before the user's
+/// own clipboard comes back. Runs in the background, after the paste.
+const RESTORE_AFTER: Duration = Duration::from_millis(300);
+/// Longest wait for a re-activated app to come to the front.
+const REFOCUS_TIMEOUT: Duration = Duration::from_millis(400);
+/// After it is in front, a moment for its window to become key.
+const REFOCUS_SETTLE: Duration = Duration::from_millis(60);
+/// After the target app read the text, how long before the user's own
+/// clipboard comes back: some apps read twice (plain and styled text).
+const RESTORE_AFTER_READ: Duration = Duration::from_millis(200);
+/// Longest wait for the previous paste's clipboard restore.
+const RESTORE_WAIT_LIMIT: Duration = Duration::from_secs(2);
+
+/// One clipboard sequence at a time (dictation, "Paste last", quick
+/// translate's insert and its ⌘C). These used to be serialised by the main
+/// thread; they now run on their callers' threads.
+static SEQUENCE: Mutex<()> = Mutex::new(());
+/// True while a paste's clipboard restore is still waiting to run.
+static RESTORE_PENDING: Mutex<bool> = Mutex::new(false);
+static RESTORE_DONE: Condvar = Condvar::new();
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Starts a clipboard sequence: waits for the previous paste's restore, so a
+/// new snapshot sees the user's clipboard and not Murmela's temporary text.
+fn begin_sequence() -> MutexGuard<'static, ()> {
+    let guard = lock(&SEQUENCE);
+    let deadline = Instant::now() + RESTORE_WAIT_LIMIT;
+    let mut pending = lock(&RESTORE_PENDING);
+    while *pending {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        pending = RESTORE_DONE
+            .wait_timeout(pending, left)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .0;
+    }
+    guard
+}
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -73,10 +121,15 @@ pub enum InsertionWarning {
 }
 
 impl InsertionWarning {
-    pub fn message(self) -> &'static str {
+    pub fn message(self) -> String {
         match self {
-            Self::AccessibilityRequired => "Text copied. To paste automatically, use Grant access and allow Murmela under Privacy & Security → Accessibility. Already allowed? Remove Murmela there and add it again.",
-            Self::PasteUnavailable => "Text copied, but Murmela couldn't paste it into the app. Paste it yourself.",
+            Self::AccessibilityRequired => format!(
+                "Text copied. To paste automatically, use Grant access and allow Murmela under Privacy & Security → {}. Already allowed? Remove Murmela there and add it again.",
+                crate::permissions::control_permission_name()
+            ),
+            Self::PasteUnavailable => {
+                "Text copied, but Murmela couldn't paste it into the app. Paste it yourself.".into()
+            }
         }
     }
 
@@ -118,13 +171,21 @@ fn paste_warning(trusted: bool) -> Option<InsertionWarning> {
 #[derive(Debug, Clone)]
 pub struct PasteTarget(String);
 
+/// Puts `text` on the clipboard and, when allowed, pastes it into the app in
+/// front with ⌘V, then gives the user's clipboard back.
+///
+/// Runs on the caller's thread, never on the main thread: the main thread
+/// must stay free, both for Murmela's interface and because a ⌘V aimed at
+/// Murmela's own window is handled there. Returns right after the key event;
+/// the clipboard restore follows in the background.
 pub fn insert_text(
-    app: &AppHandle,
+    _app: &AppHandle,
     text: &str,
     behavior: InsertBehavior,
     paste_target: Option<&PasteTarget>,
     check_active: impl Fn() -> Result<()>,
 ) -> Result<InsertionReport> {
+    let _sequence = begin_sequence();
     check_active()?;
     let warning = paste_warning(accessibility_trusted());
     let can_paste = should_attempt_paste(behavior, warning.is_none());
@@ -132,15 +193,22 @@ pub fn insert_text(
 
     check_active()?;
     crate::quick_translate::note_own_clipboard_write();
-    app.clipboard().write_text(text.to_string())?;
-    let dictated_clipboard_change_count = clipboard_restore::change_count();
+    // Text that will be pasted is temporary and marked private, and goes on
+    // the clipboard as a promise so Murmela learns when the app reads it (plan
+    // F1); text left on the clipboard for the user to paste is plain.
+    let (written, promise) = if can_paste && matches!(behavior, InsertBehavior::Paste) {
+        let (written, promise) = clipboard_restore::write_promise(text)?;
+        (written, Some(promise))
+    } else {
+        (clipboard_restore::write_text(text, can_paste)?, None)
+    };
 
-    // A reset may arrive during clipboard propagation, refocusing, or a retry.
-    // Restore only our unchanged temporary clipboard, then stop before the key event.
+    // A reset may arrive during the wait, refocusing, or a retry. Restore only
+    // our unchanged temporary clipboard, then stop before the key event.
     macro_rules! ensure_current {
         () => {
             if let Err(error) = check_active() {
-                restore_clipboard_after_paste(clipboard_snapshot, dictated_clipboard_change_count);
+                restore_now(clipboard_snapshot, &written);
                 return Err(error);
             }
         };
@@ -153,13 +221,13 @@ pub fn insert_text(
                 return Ok(InsertionReport::copied(warning));
             }
 
-            // Give the system clipboard a moment to propagate before sending ⌘V.
-            thread::sleep(Duration::from_millis(120));
+            thread::sleep(PRE_PASTE_WAIT);
             ensure_current!();
 
             let focus = refocus_paste_target(paste_target);
             ensure_current!();
             if focus.is_err() {
+                keep_for_manual_paste(text);
                 return Ok(InsertionReport::copied(Some(
                     InsertionWarning::PasteUnavailable,
                 )));
@@ -167,14 +235,40 @@ pub fn insert_text(
 
             match simulate_paste_with_retry(3, &check_active, simulate_paste) {
                 Ok(()) => {
-                    restore_clipboard_after_paste(
-                        clipboard_snapshot,
-                        dictated_clipboard_change_count,
-                    );
-                    Ok(InsertionReport::pasted())
+                    let posted = Instant::now();
+                    let Some(promise) = promise else {
+                        restore_in_background(clipboard_snapshot, written, None, RESTORE_AFTER);
+                        return Ok(InsertionReport::pasted());
+                    };
+                    match read_receipt(promise.receipt.wait_until(posted + paste_receipt::READ_WAIT), posted) {
+                        Receipt::Read(after) => {
+                            eprintln!("[insertion] the app read the text {} ms after ⌘V", after.as_millis());
+                            restore_in_background(clipboard_snapshot, written, Some(promise), RESTORE_AFTER_READ);
+                            Ok(InsertionReport::pasted())
+                        }
+                        Receipt::ReadBefore => {
+                            // Something read the clipboard before ⌘V (a clipboard
+                            // manager): the app's own read is not seen. As before.
+                            eprintln!("[insertion] the text was read before ⌘V; no receipt for the paste");
+                            restore_in_background(clipboard_snapshot, written, Some(promise), RESTORE_AFTER);
+                            Ok(InsertionReport::pasted())
+                        }
+                        Receipt::NotRead => {
+                            // No app took the text: leave it for a manual paste
+                            // instead of claiming it was pasted.
+                            eprintln!(
+                                "[insertion] no app read the text within {} ms of ⌘V",
+                                paste_receipt::READ_WAIT.as_millis()
+                            );
+                            keep_for_manual_paste(text);
+                            drop(promise);
+                            Ok(InsertionReport::copied(Some(InsertionWarning::PasteUnavailable)))
+                        }
+                    }
                 }
                 Err(_) => {
                     ensure_current!();
+                    keep_for_manual_paste(text);
                     Ok(InsertionReport::copied(Some(
                         paste_warning(accessibility_trusted())
                             .unwrap_or(InsertionWarning::PasteUnavailable),
@@ -185,23 +279,83 @@ pub fn insert_text(
     }
 }
 
-fn restore_clipboard_after_paste(
-    clipboard_snapshot: Option<ClipboardSnapshot>,
-    dictated_clipboard_change_count: isize,
-) {
-    let Some(snapshot) = clipboard_snapshot else {
-        return;
-    };
-
-    // CGEventPost queues the shortcut. Give the target app time to consume
-    // the dictated text before replacing the temporary clipboard contents.
-    thread::sleep(Duration::from_millis(300));
-
-    // The change-count guard protects content copied by the user (or another
-    // app) while the paste was in flight.
+/// The paste did not happen and the user will paste by hand: rewrite the text
+/// without the private markers, like a normal copy.
+fn keep_for_manual_paste(text: &str) {
     crate::quick_translate::note_own_clipboard_write();
-    if let Err(error) = snapshot.restore_if_unchanged(dictated_clipboard_change_count) {
-        eprintln!("failed to restore clipboard after auto-paste: {error:#}");
+    if let Err(error) = clipboard_restore::write_text(text, false) {
+        eprintln!("failed to leave the text on the clipboard: {error:#}");
+    }
+}
+
+/// Gives the user's clipboard back at once (a dictation was reset before ⌘V).
+fn restore_now(snapshot: Option<ClipboardSnapshot>, written: &WrittenClip) {
+    let Some(snapshot) = snapshot else { return };
+    crate::quick_translate::note_own_clipboard_write();
+    if let Err(error) = snapshot.restore_if_still_ours(written) {
+        eprintln!("failed to restore clipboard: {error:#}");
+    }
+}
+
+/// What the first read of the promised text says about the paste.
+#[derive(Debug, PartialEq, Eq)]
+enum Receipt {
+    /// Read this long after ⌘V: the app took the text.
+    Read(Duration),
+    /// Read before ⌘V was posted, by something else; the app's read is not
+    /// seen, since macOS asks only once.
+    ReadBefore,
+    /// Not read in time: no app took it.
+    NotRead,
+}
+
+fn read_receipt(read_at: Option<Instant>, posted: Instant) -> Receipt {
+    match read_at {
+        Some(at) if at >= posted => Receipt::Read(at - posted),
+        Some(_) => Receipt::ReadBefore,
+        None => Receipt::NotRead,
+    }
+}
+
+/// The snapshot and the promise are moved to the restore thread once and
+/// never shared.
+struct SnapshotForRestore(Option<ClipboardSnapshot>, WrittenClip, Option<Promise>);
+// SAFETY: the pasteboard items are owned only by this value, which moves to a
+// single thread and is consumed there; NSPasteboard is safe to use off the
+// main thread (quick translate already restores from worker threads). The
+// promise's provider is only kept alive here (its reference count is atomic);
+// macOS calls it on the main thread, and it reads nothing but its
+// `Arc<Receipt>`, which is Send and Sync.
+unsafe impl Send for SnapshotForRestore {}
+
+/// The user's own clipboard comes back `after` this long, off the
+/// dictation's critical path: once the app read the text (`RESTORE_AFTER_READ`),
+/// or after `RESTORE_AFTER` when no receipt says so. The promise stays alive
+/// until then. The next clipboard sequence waits for it (`begin_sequence`).
+fn restore_in_background(
+    snapshot: Option<ClipboardSnapshot>,
+    written: WrittenClip,
+    promise: Option<Promise>,
+    after: Duration,
+) {
+    if snapshot.is_none() {
+        return;
+    }
+    *lock(&RESTORE_PENDING) = true;
+    let parcel = SnapshotForRestore(snapshot, written, promise);
+    let spawned = thread::Builder::new()
+        .name("clipboard-restore".into())
+        .spawn(move || {
+            let parcel = parcel;
+            thread::sleep(after);
+            restore_now(parcel.0, &parcel.1);
+            drop(parcel.2);
+            *lock(&RESTORE_PENDING) = false;
+            RESTORE_DONE.notify_all();
+        });
+    if spawned.is_err() {
+        *lock(&RESTORE_PENDING) = false;
+        RESTORE_DONE.notify_all();
     }
 }
 
@@ -282,19 +436,34 @@ fn simulate_paste_with_retry(
     Err(last_error.unwrap_or_else(|| anyhow!("paste simulation failed")))
 }
 
+/// Brings the app where dictation started back to the front, but only when
+/// something else came forward meanwhile. Usually it is still in front, and
+/// then no `open` process and no wait are needed.
 fn refocus_paste_target(paste_target: Option<&PasteTarget>) -> Result<()> {
-    if let Some(PasteTarget(bundle_id)) = paste_target {
-        let status = Command::new("open").arg("-b").arg(bundle_id).status()?;
-        if !status.success() {
-            return Err(anyhow!("failed to reactivate target app for paste"));
-        }
-        thread::sleep(Duration::from_millis(180));
+    let Some(PasteTarget(bundle_id)) = paste_target else {
+        return Ok(());
+    };
+    let in_front = || frontmost_app().is_some_and(|front| front.bundle_id == *bundle_id);
+    if in_front() {
+        return Ok(());
     }
+    let status = Command::new("open").arg("-b").arg(bundle_id).status()?;
+    if !status.success() {
+        return Err(anyhow!("failed to reactivate target app for paste"));
+    }
+    let started = Instant::now();
+    while started.elapsed() < REFOCUS_TIMEOUT {
+        if in_front() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    thread::sleep(REFOCUS_SETTLE);
     Ok(())
 }
 
 fn simulate_paste() -> Result<()> {
-    simulate_command_key(MACOS_KEYCODE_V)
+    simulate_command_key(key_codes::paste_key())
 }
 
 /// Copies the selection in the app in front with ⌘C and returns it as text,
@@ -302,10 +471,11 @@ fn simulate_paste() -> Result<()> {
 /// (no selection, or the app ignored ⌘C). Needs Accessibility.
 pub fn copy_selection() -> Result<Option<String>> {
     use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+    let _sequence = begin_sequence();
     let snapshot = ClipboardSnapshot::capture();
     let before = clipboard_restore::change_count();
     crate::quick_translate::note_own_clipboard_write();
-    simulate_command_key(MACOS_KEYCODE_C)?;
+    simulate_command_key(key_codes::copy_key())?;
     let started = std::time::Instant::now();
     while clipboard_restore::change_count() == before {
         if started.elapsed() > Duration::from_millis(500) {
@@ -477,6 +647,17 @@ fn paste_target_from(pid: i32, bundle_id: &str, own_pid: u32) -> Option<PasteTar
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_first_read_after_cmd_v_is_the_receipt() {
+        let posted = Instant::now();
+        let later = posted + Duration::from_millis(40);
+        assert_eq!(read_receipt(Some(later), posted), Receipt::Read(Duration::from_millis(40)));
+        assert_eq!(read_receipt(Some(posted), posted), Receipt::Read(Duration::ZERO));
+        let before = posted.checked_sub(Duration::from_millis(10)).unwrap();
+        assert_eq!(read_receipt(Some(before), posted), Receipt::ReadBefore);
+        assert_eq!(read_receipt(None, posted), Receipt::NotRead);
+    }
     use super::*;
 
     #[test]
@@ -534,6 +715,21 @@ mod tests {
         active.set(true);
         assert!(simulate_paste_with_retry(3, &check, paste).is_err());
         assert_eq!(attempts.get(), 1);
+    }
+
+    #[test]
+    fn a_new_clipboard_sequence_waits_for_the_previous_restore() {
+        *lock(&RESTORE_PENDING) = true;
+        let started = Instant::now();
+        let finisher = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(80));
+            *lock(&RESTORE_PENDING) = false;
+            RESTORE_DONE.notify_all();
+        });
+        drop(begin_sequence());
+        assert!(started.elapsed() >= Duration::from_millis(70));
+        assert!(started.elapsed() < RESTORE_WAIT_LIMIT);
+        finisher.join().unwrap();
     }
 
     #[test]

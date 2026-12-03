@@ -317,13 +317,14 @@ impl Process {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         crate::managed_process::isolate(&mut command);
         let mut child = ManagedChild::new(
             command
                 .spawn()
                 .map_err(|_| anyhow!("LIVE_PAIR_SETUP: Could not start the live-pair helper."))?,
         );
+        crate::managed_process::drain_stderr(&mut child.0, "live-pair");
         let mut stdin = child
             .stdin
             .take()
@@ -1065,6 +1066,8 @@ struct AudioState {
     error: Option<String>,
     processed: usize,
     maximum_lag: usize,
+    /// The committed preview text so far (for the Cohere final pass's language).
+    preview: String,
 }
 
 pub(crate) struct Completion {
@@ -1092,7 +1095,25 @@ fn active(cancelled: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
+impl crate::final_pass::LiveAudio for LiveSession {
+    fn samples_since(&self, from: usize) -> (Vec<f32>, bool) {
+        let state = lock(&self.state);
+        let from = from.min(state.samples.len());
+        (state.samples[from..].to_vec(), state.finished)
+    }
+    fn preview(&self) -> String {
+        lock(&self.state).preview.clone()
+    }
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
 impl LiveSession {
+    /// The whole dictation at 16 kHz mono, as the live pair heard it.
+    pub fn samples(&self) -> Vec<f32> {
+        lock(&self.state).samples.clone()
+    }
     pub fn activate(&self) {
         self.armed.store(true, Ordering::SeqCst);
     }
@@ -1277,6 +1298,7 @@ fn stream(
         }
         committed = progress.committed_text;
         let mut state = lock(&run.state);
+        state.preview.clone_from(&committed);
         state.processed = cursor - LEAD_SILENCE_SAMPLES;
         let lag = ((state.samples.len() - state.processed) * 1000 / 16000) as u64;
         let finished = state.finished;

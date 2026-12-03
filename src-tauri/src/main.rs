@@ -7,10 +7,12 @@ use murmela_lib::{
     audio_files,
     autostart,
     desktop_shell,
+    diagnostics,
     diarization,
     diarization_worker,
     dictation,
     feedback,
+    history_retention,
     file_jobs,
     insertion,
     key_gesture,
@@ -35,6 +37,7 @@ use murmela_lib::{
     storage,
     text_translation,
     transcript_commands,
+    transcribe_helper,
     transcription_worker,
     translation,
     updates,
@@ -238,12 +241,30 @@ fn update_settings(
     }
     let diarization_change = patch.file_diarization_enabled;
     let history_change = patch.save_history.is_some();
+    let retention_change = patch.history_retention_days.is_some() || patch.history_retention_all.is_some();
     let translation_change = patch.translation_enabled;
     let translation_model_change = patch.translation_model_id.is_some();
+    // Live dictation stays loaded while the shortcut or the record button uses it.
+    let engine_change = patch.shortcut_dictation_selected_model_id.is_some()
+        || patch.quick_dictate_selected_model_id.is_some();
     let settings =
         storage::update_settings(state.inner(), patch).map_err(|error| error.to_string())?;
     if history_change {
         state.dictation_controller.refresh_tray_recents();
+    }
+    if engine_change {
+        state.dictation_controller.sync_live_pair();
+    }
+    if retention_change {
+        // A shorter period applies at once, not at the next hourly sweep.
+        let db_path = state.db_path.clone();
+        let meetings_dir = state.meetings.meetings_dir().to_path_buf();
+        let dictation = state.dictation_controller.clone();
+        std::thread::spawn(move || {
+            if let Err(error) = history_retention::purge_now(&db_path, &meetings_dir, &dictation) {
+                eprintln!("[history] retention purge failed: {error:#}");
+            }
+        });
     }
     let integration_result = (|| -> Result<(), String> {
         if sync_autostart {
@@ -308,6 +329,13 @@ fn update_settings(
                 quick_translate_my_language: Some(previous.quick_translate_my_language.clone()),
                 quick_translate_last_target: Some(previous.quick_translate_last_target.clone()),
                 quick_translate_save_history: Some(previous.quick_translate_save_history),
+                remove_fillers: Some(previous.remove_fillers),
+                paragraph_breaks: Some(previous.paragraph_breaks),
+                trailing_space: Some(previous.trailing_space),
+                dictation_languages: Some(previous.dictation_languages.clone()),
+                live_pair_final_pass: Some(previous.live_pair_final_pass),
+                history_retention_days: Some(previous.history_retention_days),
+                history_retention_all: Some(previous.history_retention_all),
             },
         )
         .map_err(|rollback| format!("{error}; could not restore previous settings: {rollback}"))?;
@@ -907,20 +935,51 @@ async fn preview_transcription(
             None
         };
         let _session_guard = session.as_ref().map(|s| app_state.translation.guard(s));
-        let (_permit, warm_worker) = match &session {
-            Some(session) => app_state.translation.acquire_for_asr(session),
-            None => app_state
-                .translation
-                .acquire_background(
-                    &uuid::Uuid::new_v4().to_string(),
-                    &std::sync::atomic::AtomicBool::new(false),
-                )
-                .map(|permit| (permit, None)),
+        // The record button on Live dictation: the text is already there
+        // (with Cohere and the Dictionary); only a translation needs a turn.
+        let live_text = session
+            .as_ref()
+            .and_then(|session| app_state.dictation_controller.finish_record_button_live(session));
+        let mut _permit = None;
+        let mut warm_worker = None;
+        match (&session, &live_text) {
+            (Some(session), Some(_)) => {
+                if session.mode != translation::OutputMode::Original {
+                    _permit = Some(app_state.translation.acquire(session).map_err(|e| e.to_string())?);
+                }
+            }
+            (Some(session), None) => {
+                let (permit, warm) = app_state
+                    .translation
+                    .acquire_for_asr(session)
+                    .map_err(|e| e.to_string())?;
+                _permit = Some(permit);
+                warm_worker = warm;
+            }
+            (None, _) => {
+                _permit = Some(
+                    app_state
+                        .translation
+                        .acquire_background(
+                            &uuid::Uuid::new_v4().to_string(),
+                            &std::sync::atomic::AtomicBool::new(false),
+                        )
+                        .map_err(|e| e.to_string())?,
+                );
+            }
         }
-        .map_err(|e| e.to_string())?;
         let vocabulary_prompt = vocabulary::build_asr_prompt_from_db_path(&app_state.db_path)
             .map_err(|error| error.to_string())?;
 
+        // Live dictation only runs while recording. When it gave up (past
+        // five minutes, or a failure), the shortcut's fallback engine takes the file.
+        let selected_model_id = if live_text.is_none()
+            && request.selected_model_id.as_deref() == Some(live_pair::MODEL_ID)
+        {
+            dictation::batch_fallback_model(app_state.engine.as_ref()).map(|model| model.id)
+        } else {
+            request.selected_model_id.clone()
+        };
         let engine_request = FileTranscriptionRequest {
             use_context: Some(match request.source_kind {
                 asr::PreviewSourceKind::QuickDictate => {
@@ -931,7 +990,7 @@ async fn preview_transcription(
                 }
             }),
             profile: request.profile,
-            selected_model_id: request.selected_model_id.clone(),
+            selected_model_id,
             language_mode: request.language_mode,
             fixed_language: request.fixed_language.clone(),
             timestamps: request.timestamps,
@@ -943,18 +1002,45 @@ async fn preview_transcription(
                 .map(|prompt| prompt.terms.clone())
                 .unwrap_or_default(),
         };
-        let result = if let Some(session) = &session {
-            app_state
+        let from_live = live_text.is_some();
+        let result = match (live_text, &session, &_permit) {
+            (Some(text), _, _) => Ok(text),
+            (None, Some(session), Some(permit)) => app_state
                 .translation
-                .transcribe(session, engine_request, &_permit, warm_worker)
-        } else {
-            app_state.engine.transcribe_file(engine_request, None)
+                .transcribe(session, engine_request, permit, warm_worker),
+            _ => app_state.engine.transcribe_file(engine_request, None),
         };
-
         Ok(match result {
             Ok(result) => {
-                let corrected = vocabulary::correct_transcript_result(&app_state.db_path, result)
-                    .map_err(|error| error.to_string())?;
+                let corrected = if from_live {
+                    result
+                } else {
+                    vocabulary::correct_transcript_result(&app_state.db_path, result)
+                        .map_err(|error| error.to_string())?
+                };
+                // Quick Dictate loses fillers like shortcut dictation (plan
+                // E1); a previewed file stays verbatim.
+                let quick = request.source_kind == asr::PreviewSourceKind::QuickDictate;
+                let cleanup = storage::get_settings_from_db_path(&app_state.db_path)
+                    .map(|settings| (settings.remove_fillers, settings.paragraph_breaks))
+                    .unwrap_or((true, true));
+                let corrected = if quick && cleanup.0 {
+                    murmela_lib::text_cleanup::tidy_dictation(corrected)
+                } else {
+                    corrected
+                };
+                // Paragraphs in a long Quick Dictate too (plan E6).
+                let corrected = if quick && cleanup.1 {
+                    let duration = app_state
+                        .recording_controller
+                        .status()
+                        .ok()
+                        .and_then(|status| status.duration_ms)
+                        .unwrap_or(0);
+                    murmela_lib::text_cleanup::paragraphs_for(corrected, duration as i64)
+                } else {
+                    corrected
+                };
                 let dictation_output = session
                     .as_ref()
                     .map(|session| {
@@ -1142,12 +1228,20 @@ async fn start_recording_session(
                 if let Some(id) = status.current_session_id.clone() {
                     state.translation.bind_recording(id, None);
                 }
+                let session = session.as_ref().expect("dictation session");
                 let _ = state.desktop_shell.set_overlay_payload(
                     desktop_shell::DictationOverlayPayload {
                         phase: desktop_shell::OverlayPhase::Listening,
+                        // Live dictation's words stream to this session.
+                        session_id: Some(session.id.clone()),
                         ..Default::default()
                     },
                 );
+                // With Live dictation as the button's engine, words appear
+                // while you speak; without it the file is transcribed at stop.
+                if let Err(error) = state.dictation_controller.start_record_button_live(session) {
+                    eprintln!("[record-button] live dictation unavailable ({error:#}); the recording is transcribed at stop");
+                }
                 if let Some(reservation) = reservation {
                     reservation.disarm();
                 }
@@ -1174,6 +1268,7 @@ async fn stop_recording_session(
             .map_err(|error| error.to_string());
         shutdown::set_manual_handoff(result.is_ok());
         if let Ok(recording) = &result {
+            state.dictation_controller.record_button_stopped(recording);
             state.translation.bind_recording(
                 recording.session_id.clone(),
                 Some(recording.file_path.clone()),
@@ -1184,6 +1279,7 @@ async fn stop_recording_session(
                     .phase(&session, "handoff", "Preparing transcription…");
             }
         } else {
+            state.dictation_controller.cancel_record_button_live();
             state.translation.cancel();
         }
         let enabled = storage::get_settings(&state)
@@ -1202,6 +1298,7 @@ async fn stop_recording_session(
 fn cancel_recording_session(
     state: tauri::State<'_, AppState>,
 ) -> Result<RecordingStatusResponse, String> {
+    state.dictation_controller.cancel_record_button_live();
     state.translation.cancel();
     shutdown::set_manual_handoff(false);
     let _ = state.desktop_shell.set_overlay_payload(Default::default());
@@ -1335,6 +1432,12 @@ fn get_dictation_readiness(
 #[tauri::command]
 fn open_accessibility_settings() {
     insertion::open_accessibility_settings();
+}
+
+/// The name System Settings shows for the paste permission on this macOS.
+#[tauri::command]
+fn control_permission_name() -> &'static str {
+    permissions::control_permission_name()
 }
 
 #[tauri::command]
@@ -1570,6 +1673,18 @@ fn get_feedback_status(state: tauri::State<'_, AppState>) -> Result<feedback::Fe
     feedback::status(&state.db_path).map_err(|error| error.to_string())
 }
 
+/// The diagnostics report the user may attach to feedback, to read first.
+#[tauri::command]
+async fn get_feedback_diagnostics(app: tauri::AppHandle) -> Result<String, String> {
+    let version = app.package_info().version.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        diagnostics::report(&diagnostics::collect(state.inner(), &version))
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 async fn send_feedback(
     app: tauri::AppHandle,
@@ -1674,6 +1789,16 @@ fn create_vocabulary_term(
     vocabulary::create_vocabulary_term(state.inner(), input).map_err(|error| error.to_string())
 }
 
+/// "Always write it as …" from a transcript (plan E5).
+#[tauri::command]
+fn learn_vocabulary_spelling(
+    state: tauri::State<'_, AppState>,
+    heard: String,
+    wanted: String,
+) -> Result<VocabularyTerm, String> {
+    vocabulary::learn_spelling(state.inner(), &heard, &wanted).map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 fn update_vocabulary_term(
     state: tauri::State<'_, AppState>,
@@ -1737,6 +1862,8 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             shutdown::install_macos_termination_handler(app.handle())?;
+            // Main thread: the keyboard-layout API is main-thread only.
+            insertion::watch_keyboard_layout();
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
                 // A link that launched the app arrives here; later ones through on_open_url.
@@ -1760,6 +1887,7 @@ fn main() {
                     Ok(app_state) => {
 
                         app_state.dictation_controller.refresh_tray_recents();
+                        transcribe_helper::prewarm_for(&app_state);
                         if app_handle.manage(app_state) {
                             updates::start(&app_handle);
                             quick_translate::start(&app_handle);
@@ -1905,6 +2033,7 @@ fn main() {
             reset_quick_dictation,
             get_dictation_readiness,
             open_accessibility_settings,
+            control_permission_name,
             request_accessibility_access,
             quick_translate::quick_translate_current,
             quick_translate::quick_translate_close,
@@ -1935,6 +2064,7 @@ fn main() {
             get_network_activity,
             clear_network_activity,
             get_feedback_status,
+            get_feedback_diagnostics,
             send_feedback,
             dismiss_feedback_prompt,
             get_referral_link,
@@ -1956,6 +2086,7 @@ fn main() {
             resume_shortcut_capture,
             list_vocabulary_terms,
             create_vocabulary_term,
+            learn_vocabulary_spelling,
             update_vocabulary_term,
             delete_vocabulary_term
         ])

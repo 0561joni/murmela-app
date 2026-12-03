@@ -42,4 +42,20 @@ describe("Feedback", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("shows the diagnostics in full before they can be sent, and only when asked", async () => {
+    render(<FeedbackDialog onClose={vi.fn()} />);
+    fireEvent.change(screen.getByPlaceholderText("I wish Murmela could…"), { target: { value: "Paste fails in Word" } });
+    expect(screen.queryByLabelText("Diagnostics that will be sent")).toBeNull();
+    expect(screen.getByText(/plus Murmela's version and plan\./)).toBeTruthy();
+
+    fireEvent.click(screen.getByLabelText(/^Include diagnostics/));
+    const preview = await screen.findByLabelText("Diagnostics that will be sent");
+    expect(await screen.findByText(/Device Control and Data Access: allowed/)).toBeTruthy();
+    expect(preview.textContent).toContain("Engine errors since Murmela started");
+    expect(screen.getByText(/and the diagnostics above/)).toBeTruthy();
+
+    fireEvent.click(screen.getByLabelText(/^Include diagnostics/));
+    expect(screen.queryByLabelText("Diagnostics that will be sent")).toBeNull();
+  });
 });

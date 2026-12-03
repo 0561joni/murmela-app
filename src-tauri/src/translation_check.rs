@@ -82,7 +82,8 @@ fn has_preface(output: &str) -> bool {
 }
 
 /// Digits of every number, ignoring grouping/decimal separators, which
-/// legitimately change between languages ("3.5" → "3,5", "1.000" → "1 000").
+/// legitimately change between languages ("3.5" → "3,5", "1.000" → "1 000",
+/// and clock times "7.30" → "7:30" → "7h30").
 fn number_signature(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut numbers = Vec::new();
@@ -92,7 +93,7 @@ fn number_signature(text: &str) -> Vec<String> {
             current.push(ch);
             continue;
         }
-        let joins_digits = matches!(ch, '.' | ',' | ' ' | '\u{a0}' | '\u{202f}' | '\'')
+        let joins_digits = matches!(ch, '.' | ',' | ' ' | '\u{a0}' | '\u{202f}' | '\'' | ':' | 'h')
             && !current.is_empty()
             && chars.get(index + 1).is_some_and(|next| next.is_ascii_digit());
         if joins_digits {
@@ -191,6 +192,15 @@ mod tests {
             "es-AR"
         )
         .is_empty());
+        // Clock times change their separator between languages.
+        assert!(check_translation(
+            "Okay, dann versuche ich um 7.30 Uhr schon loszukommen und dann sollte ich kurz nach neun bei dir sein.",
+            "Dale, entonces intento salir a las 7:30 y debería estar en tu casa poco después de las nueve.",
+            "es-AR"
+        )
+        .is_empty());
+        assert!(check_translation("Wir treffen uns um 18.45 Uhr.", "On se retrouve à 18h45.", "fr").is_empty());
+        assert!(check_translation("Meet me at 6:15.", "Treffen wir uns um 6.15 Uhr.", "de").is_empty());
     }
 
     #[test]
@@ -213,6 +223,10 @@ mod tests {
         );
         assert_eq!(
             check_translation("Es kostet 125 Euro.", "Cuesta 152 euros.", "es-AR"),
+            ["numbers_changed"]
+        );
+        assert_eq!(
+            check_translation("Um 7.30 Uhr.", "A las 8:30.", "es-AR"),
             ["numbers_changed"]
         );
         assert_eq!(check_translation("Hast du Zeit?", "¿Tienes tiempo?", "es-AR"), ["tuteo"]);

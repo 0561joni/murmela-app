@@ -96,7 +96,59 @@ enum MatchCandidateSource {
 struct VocabularyMatcher {
     exact: HashMap<(usize, String), String>,
     fuzzy: HashMap<usize, Vec<MatchCandidate>>,
+    /// The user's own terms (not the built-ins) with "correct close matches"
+    /// on, for the phonetic stage (plan E3).
+    phonetic: Vec<PhoneticCandidate>,
 }
+
+/// A spelling of a user term, folded (lower case, no accents), joined and
+/// word by word.
+struct PhoneticCandidate {
+    canonical: String,
+    folded: String,
+    words: Vec<String>,
+    /// The language its letters give away (ü → de, é → fr, ñ → es), if any.
+    script_language: Option<&'static str>,
+}
+
+/// "Weißgerber" is German, "déploiement" French, "Joaquín" Spanish: such a
+/// term is not matched by sound in a dictation known to be in another
+/// language ("deployment", "fourth" → "Fürth").
+fn script_language(term: &str) -> Option<&'static str> {
+    let lower = term.to_lowercase();
+    if lower.contains(['ä', 'ö', 'ü', 'ß']) {
+        Some("de")
+    } else if lower.contains(['é', 'è', 'ê', 'ç', 'œ', 'à', 'ù', 'ë', 'ï', 'î', 'ô', 'û']) {
+        Some("fr")
+    } else if lower.contains(['ñ', 'í', 'ó', 'ú', 'á', '¿', '¡']) {
+        Some("es")
+    } else {
+        None
+    }
+}
+
+/// Endings that make an inflected form in a language: a heard word that is
+/// the term plus one of these (or the other way round) is left alone.
+fn inflection_endings(language: Option<&str>) -> &'static [&'static str] {
+    match language.map(|code| code.split(['-', '_']).next().unwrap_or(code)) {
+        Some("de") => &["e", "en", "n", "s", "es", "er", "em", "ern", "ens"],
+        Some("fr") => &["s", "x", "e", "es"],
+        Some("es") | Some("it") | Some("pt") => &["s", "es"],
+        _ => &["s", "es", "ed", "ing", "er", "ers"],
+    }
+}
+
+/// Phonetic stage (plan E3): cost = 0.55 × spelling distance + 0.45 × sound
+/// distance, both Damerau-Levenshtein over the longer length. Accepted below
+/// 0.19, when the runner-up is at least 0.04 behind and the first letters
+/// agree.
+const PHONETIC_SPELLING_WEIGHT: f64 = 0.55;
+const PHONETIC_SOUND_WEIGHT: f64 = 0.45;
+const PHONETIC_MAX_COST: f64 = 0.19;
+const PHONETIC_MIN_LEAD: f64 = 0.04;
+const PHONETIC_MIN_LETTERS: usize = 5;
+/// At most this share of the letters may differ: "latency" is not "Latenz".
+const PHONETIC_MAX_SPELLING: f64 = 0.25;
 
 #[derive(Clone)]
 struct TokenPart {
@@ -123,6 +175,7 @@ enum CorrectionStrategy {
     ExactCanonical,
     ExactAlias,
     FuzzyAlias,
+    Phonetic,
 }
 
 pub fn seed_builtin_terms(state: &AppState) -> Result<()> {
@@ -253,7 +306,11 @@ pub fn create_vocabulary_term(
 ) -> Result<VocabularyTerm> {
     let prepared = prepare_term_input(input.canonical, input.aliases, input.match_mode)?;
     let connection = open_connection(state)?;
-    ensure_no_conflicts(&connection, &prepared, None)?;
+    create_term_with(&connection, prepared)
+}
+
+fn create_term_with(connection: &Connection, prepared: PreparedTermInput) -> Result<VocabularyTerm> {
+    ensure_no_conflicts(connection, &prepared, None)?;
 
     let term_id = Uuid::new_v4().to_string();
     let created_at = Utc::now().to_rfc3339();
@@ -285,7 +342,7 @@ pub fn create_vocabulary_term(
     }
 
     transaction.commit()?;
-    get_vocabulary_term_by_id(&connection, &term_id)?
+    get_vocabulary_term_by_id(connection, &term_id)?
         .ok_or_else(|| anyhow!("created vocabulary term not found"))
 }
 
@@ -296,9 +353,17 @@ pub fn update_vocabulary_term(
 ) -> Result<VocabularyTerm> {
     let prepared = prepare_term_input(input.canonical, input.aliases, input.match_mode)?;
     let connection = open_connection(state)?;
-    let existing = get_vocabulary_term_by_id(&connection, term_id)?
+    update_term_with(&connection, term_id, prepared)
+}
+
+fn update_term_with(
+    connection: &Connection,
+    term_id: &str,
+    prepared: PreparedTermInput,
+) -> Result<VocabularyTerm> {
+    let existing = get_vocabulary_term_by_id(connection, term_id)?
         .ok_or_else(|| anyhow!("VOCABULARY_NOT_FOUND: term {term_id} does not exist"))?;
-    ensure_no_conflicts(&connection, &prepared, Some(term_id))?;
+    ensure_no_conflicts(connection, &prepared, Some(term_id))?;
 
     let updated_at = Utc::now().to_rfc3339();
     let transaction = connection.unchecked_transaction()?;
@@ -327,12 +392,64 @@ pub fn update_vocabulary_term(
     }
     transaction.commit()?;
 
-    let updated = get_vocabulary_term_by_id(&connection, term_id)?
+    let updated = get_vocabulary_term_by_id(connection, term_id)?
         .ok_or_else(|| anyhow!("updated vocabulary term not found"))?;
     Ok(VocabularyTerm {
         is_builtin: existing.is_builtin,
         ..updated
     })
+}
+
+/// "Always write it as …" (plan E5): `heard` is what a transcript says,
+/// `wanted` how it should be written. One step:
+/// - a term spelled `wanted` already exists → `heard` becomes another alias;
+/// - otherwise a new term `wanted` with `heard` as its alias (close matches
+///   on, like a term added by hand).
+///
+/// The usual conflict rules apply: a spelling already belonging to another
+/// term is refused with `VOCABULARY_CONFLICT`.
+pub fn learn_spelling(state: &AppState, heard: &str, wanted: &str) -> Result<VocabularyTerm> {
+    let connection = open_connection(state)?;
+    learn_spelling_with(&connection, heard, wanted)
+}
+
+fn learn_spelling_with(connection: &Connection, heard: &str, wanted: &str) -> Result<VocabularyTerm> {
+    let wanted = wanted.trim();
+    let heard = heard.trim();
+    let normalized_wanted = normalize_for_match(wanted);
+    if normalized_wanted.is_empty() {
+        return Err(anyhow!("VOCABULARY_INVALID: type how it should be written"));
+    }
+    if heard.chars().count() > 80 || wanted.chars().count() > 80 {
+        return Err(anyhow!("VOCABULARY_INVALID: choose a word or a short phrase"));
+    }
+    let existing: Option<String> = connection
+        .query_row(
+            "SELECT id FROM custom_vocabulary_terms WHERE normalized_canonical = ?1 LIMIT 1",
+            [&normalized_wanted],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match existing {
+        Some(term_id) => {
+            let term = get_vocabulary_term_by_id(connection, &term_id)?
+                .ok_or_else(|| anyhow!("VOCABULARY_NOT_FOUND: term {term_id} does not exist"))?;
+            let mut aliases: Vec<String> = term.aliases.iter().map(|alias| alias.alias.clone()).collect();
+            aliases.push(heard.to_string());
+            // Keeps the term's own spelling unless only its case differs:
+            // then the user's casing wins ("murmela" → "Murmela").
+            let prepared = prepare_term_input(wanted.to_string(), aliases, term.match_mode)?;
+            update_term_with(connection, &term_id, prepared)
+        }
+        None => {
+            let prepared = prepare_term_input(
+                wanted.to_string(),
+                vec![heard.to_string()],
+                MatchMode::ExactAndFuzzy,
+            )?;
+            create_term_with(connection, prepared)
+        }
+    }
 }
 
 pub fn delete_vocabulary_term(state: &AppState, term_id: &str) -> Result<()> {
@@ -368,9 +485,12 @@ pub(crate) fn correct_transcript_with_terms(
     // first word when the previous segment ended a sentence.
     let mut sentence_start = true;
     for segment in transcript.segments {
+        let language = Some(segment.language_code.as_str())
+            .filter(|code| !code.is_empty() && *code != "und")
+            .or_else(|| transcript.detected_languages.first().map(String::as_str));
         let (corrected_text, decisions) = matcher
             .as_ref()
-            .map(|matcher| correct_segment_text_with_decisions(&segment.text, matcher))
+            .map(|matcher| correct_segment_text_with_decisions(&segment.text, matcher, language))
             .unwrap_or_else(|| (segment.text.clone(), Vec::new()));
         let postprocessed_text = clean_punctuation_text_from(&corrected_text, sentence_start);
         if !postprocessed_text.is_empty() {
@@ -694,6 +814,21 @@ fn build_matcher(terms: &[VocabularyTerm]) -> VocabularyMatcher {
                 .entry((token_count, normalized.clone()))
                 .or_insert_with(|| term.canonical.clone());
 
+            // Terms with digits ("ISO 26262", "Paragraf 7") are matched by
+            // sound only where the same digits were heard (`phonetic_match`).
+            if !term.is_builtin && term.match_mode == MatchMode::ExactAndFuzzy {
+                let words: Vec<String> = normalized.split_whitespace().map(crate::phonetic::fold).collect();
+                let folded = words.concat();
+                if folded.chars().count() >= PHONETIC_MIN_LETTERS {
+                    matcher.phonetic.push(PhoneticCandidate {
+                        canonical: term.canonical.clone(),
+                        folded,
+                        words,
+                        script_language: script_language(&term.canonical),
+                    });
+                }
+            }
+
             if source == MatchCandidateSource::Alias && term.match_mode == MatchMode::ExactAndFuzzy
             {
                 matcher
@@ -714,6 +849,7 @@ fn build_matcher(terms: &[VocabularyTerm]) -> VocabularyMatcher {
 fn correct_segment_text_with_decisions(
     input: &str,
     matcher: &VocabularyMatcher,
+    language: Option<&str>,
 ) -> (String, Vec<CorrectionDecision>) {
     let tokens = tokenize_with_whitespace(input);
     if tokens.is_empty() {
@@ -754,6 +890,13 @@ fn correct_segment_text_with_decisions(
                 ));
                 break;
             }
+        }
+
+        if replacement.is_none() && !matcher.phonetic.is_empty() {
+            replacement = phonetic_match(&tokens[index..], matcher, language)
+                .map(|(span_len, canonical, cost)| {
+                    (span_len, canonical, CorrectionStrategy::Phonetic, Some(cost))
+                });
         }
 
         if let Some((span_len, canonical, strategy, score)) = replacement {
@@ -835,6 +978,291 @@ fn fuzzy_match(
     }
 
     Some((candidate.canonical.clone(), score))
+}
+
+/// The user term that the next one to three tokens most likely are, by
+/// spelling and sound (plan E3): (tokens used, canonical, cost).
+fn phonetic_match(
+    tokens: &[TokenPart],
+    matcher: &VocabularyMatcher,
+    language: Option<&str>,
+) -> Option<(usize, String, f64)> {
+    // Best cost per canonical over every span length; the runner-up rule
+    // compares different terms only.
+    let mut best: HashMap<&str, (usize, f64)> = HashMap::new();
+    for span_len in 1..=MAX_TOKEN_SPAN.min(tokens.len()) {
+        let span = &tokens[..span_len];
+        // Codes, addresses and paths are never respelled; numbers only into a
+        // term with the same numbers ("Paragraph 7" → "Paragraf 7").
+        if span
+            .iter()
+            .any(|token| token.raw.chars().any(|c| matches!(c, '@' | '/' | '`' | '\\')))
+        {
+            break;
+        }
+        let span_digits = digit_groups(&span.iter().map(|token| token.raw.as_str()).collect::<Vec<_>>().join(" "));
+        let normalized = normalize_span(span);
+        if normalized.is_empty() || is_ambiguous_common_span(&normalized) {
+            continue;
+        }
+        let words: Vec<String> = normalized.split_whitespace().map(crate::phonetic::fold).collect();
+        let folded = words.concat();
+        let letters = folded.chars().count();
+        if letters < PHONETIC_MIN_LETTERS {
+            continue;
+        }
+        // An umlaut makes another German word ("nördlichen" is not
+        // "Nordlicht"): a heard umlaut is only matched to a term that has one.
+        let heard_umlaut = normalized.contains(['ä', 'ö', 'ü']);
+        let key = crate::phonetic::key(&folded, language);
+        let dictation_language = language.map(|code| code.split(['-', '_']).next().unwrap_or(code));
+        for candidate in &matcher.phonetic {
+            if candidate.folded.chars().next() != folded.chars().next() {
+                continue;
+            }
+            if digit_groups(&candidate.canonical) != span_digits {
+                continue;
+            }
+            // Only the accents differ ("Joaquin" for "Joaquín"): the same
+            // letters, so the term's language does not matter.
+            let same_letters = folded == candidate.folded;
+            if heard_umlaut && !candidate.canonical.to_lowercase().contains(['ä', 'ö', 'ü']) {
+                continue;
+            }
+            if let (Some(term_language), Some(spoken)) = (candidate.script_language, dictation_language) {
+                if term_language != spoken && !same_letters {
+                    continue;
+                }
+            }
+            let name = is_name(&candidate.canonical);
+            if !words_may_match(&words, &candidate.words, &folded, &candidate.folded, language, name) {
+                continue;
+            }
+            let candidate_letters = candidate.folded.chars().count();
+            if letters.abs_diff(candidate_letters) > 2.max(candidate_letters * 3 / 10) {
+                continue;
+            }
+            let spelling = strsim::damerau_levenshtein(&folded, &candidate.folded) as f64
+                / letters.max(candidate_letters) as f64;
+            if spelling > PHONETIC_MAX_SPELLING {
+                continue;
+            }
+            let candidate_key = crate::phonetic::key(&candidate.folded, language);
+            let sound = strsim::damerau_levenshtein(&key, &candidate_key) as f64
+                / key.chars().count().max(candidate_key.chars().count()).max(1) as f64;
+            let cost = PHONETIC_SPELLING_WEIGHT * spelling + PHONETIC_SOUND_WEIGHT * sound;
+            let entry = best.entry(candidate.canonical.as_str()).or_insert((span_len, f64::MAX));
+            if cost < entry.1 {
+                *entry = (span_len, cost);
+            }
+        }
+    }
+    let mut ranked: Vec<(&str, usize, f64)> = best
+        .into_iter()
+        .map(|(canonical, (span_len, cost))| (canonical, span_len, cost))
+        .collect();
+    ranked.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let &(canonical, span_len, cost) = ranked.first()?;
+    if cost >= PHONETIC_MAX_COST {
+        return None;
+    }
+    if ranked.get(1).is_some_and(|runner_up| runner_up.2 - cost < PHONETIC_MIN_LEAD) {
+        return None;
+    }
+    // Already spelled as the term: nothing to do.
+    if normalize_span(&tokens[..span_len]) == normalize_for_match(canonical) {
+        return None;
+    }
+    Some((span_len, canonical.to_string(), cost))
+}
+
+/// Guards of the phonetic stage (plan E3, from the corpus run):
+/// - a different number of words only when the letters are the same apart
+///   from spaces and hyphens ("Termsheet" → "Term Sheet"), so a neighbouring
+///   word is never swallowed ("die Due Diligence");
+/// - word by word, at most half of each word's letters differ ("connection
+///   per" is not "connection pool");
+/// - a word that only differs by an inflection ending of the dictation's
+///   language is not a mishearing ("error rates", "booking", "rebuts"), but
+///   "Clark" can still become "Clarke" in English;
+/// - in a name of several capitalised words (`name`), a word heard without
+///   the term's ending is still that name when the other words match
+///   ("Emily Clark" → "Emily Clarke" in German too); a heard word longer than
+///   the term ("Release Branches") stays an inflection.
+fn words_may_match(
+    span: &[String],
+    term: &[String],
+    span_joined: &str,
+    term_joined: &str,
+    language: Option<&str>,
+    name: bool,
+) -> bool {
+    if span_joined == term_joined {
+        return true;
+    }
+    if span.len() != term.len() {
+        return false;
+    }
+    let others_match = |index: usize| span.iter().zip(term).enumerate().all(|(other, (a, b))| other == index || a == b);
+    span.iter().zip(term).enumerate().all(|(index, (heard, wanted))| {
+        if heard == wanted {
+            return true;
+        }
+        let (shorter, longer) = if heard.len() <= wanted.len() { (heard, wanted) } else { (wanted, heard) };
+        if let Some(ending) = longer.strip_prefix(shorter.as_str()) {
+            let name_without_ending = name && span.len() > 1 && heard == shorter && others_match(index);
+            if inflection_endings(language).contains(&ending) && !name_without_ending {
+                return false;
+            }
+        }
+        let distance = strsim::damerau_levenshtein(heard, wanted);
+        distance * 2 <= wanted.chars().count().max(heard.chars().count())
+    })
+}
+
+/// Dictionary terms that a second transcript of the same dictation got and
+/// `primary` missed, put into `primary` (plan: vocabulary for the final text).
+///
+/// Live dictation's final text is Cohere's, which knows no vocabulary, while
+/// Parakeet's text of the same audio sometimes has a term Cohere misheard
+/// ("EBITDA-Marge" against "EBDR-Marge"). Both are corrected with the user's
+/// terms, lined up word by word, and where the second has a whole term
+/// between two words both agree on, and the first has at most a few other
+/// words there, the first takes the term. Returns the text and the terms
+/// taken.
+pub fn rescue_terms(
+    primary: &str,
+    secondary: &str,
+    terms: &[VocabularyTerm],
+    language: Option<&str>,
+) -> (String, Vec<String>) {
+    if terms.is_empty() || secondary.trim().is_empty() {
+        return (primary.to_string(), Vec::new());
+    }
+    let matcher = build_matcher(terms);
+    let (first, _) = correct_segment_text_with_decisions(primary, &matcher, language);
+    let (second, _) = correct_segment_text_with_decisions(secondary, &matcher, language);
+    let first_tokens = tokenize_with_whitespace(&first);
+    let second_tokens = tokenize_with_whitespace(&second);
+    let key = |token: &TokenPart| normalize_for_match(&token.raw);
+    let first_keys: Vec<String> = first_tokens.iter().map(key).collect();
+    let second_keys: Vec<String> = second_tokens.iter().map(key).collect();
+    let pairs = aligned_pairs(&first_keys, &second_keys);
+
+    let term_keys: Vec<(String, Vec<String>)> = terms
+        .iter()
+        .filter(|term| !term.is_builtin)
+        .map(|term| {
+            let words = normalize_for_match(&term.canonical).split_whitespace().map(String::from).collect();
+            (term.canonical.clone(), words)
+        })
+        .filter(|(_, words): &(String, Vec<String>)| !words.is_empty())
+        .collect();
+    let holds = |keys: &[String], words: &[String]| keys.windows(words.len()).any(|window| window == words);
+
+    // (first range, second range, term), left to right, not overlapping.
+    let mut rescues: Vec<(std::ops::Range<usize>, std::ops::Range<usize>, String)> = Vec::new();
+    for (canonical, words) in &term_keys {
+        let mut start = 0;
+        while start + words.len() <= second_keys.len() {
+            if second_keys[start..start + words.len()] != words[..] {
+                start += 1;
+                continue;
+            }
+            let end = start + words.len();
+            start = end;
+            // The nearest agreed words around the term (or the text's ends).
+            let before = pairs.iter().rev().find(|(_, j)| *j < end - words.len()).copied();
+            let after = pairs.iter().find(|(_, j)| *j >= end).copied();
+            let first_range = before.map_or(0, |(i, _)| i + 1)..after.map_or(first_keys.len(), |(i, _)| i);
+            let second_range = before.map_or(0, |(_, j)| j + 1)..after.map_or(second_keys.len(), |(_, j)| j);
+            if first_range.start > first_range.end
+                || second_range.len() > words.len() + RESCUE_EXTRA_WORDS
+                || first_range.len() > words.len() + RESCUE_EXTRA_WORDS
+                || holds(&first_keys[first_range.clone()], words)
+                || rescues.iter().any(|(taken, _, _)| taken.start < first_range.end && first_range.start < taken.end)
+            {
+                continue;
+            }
+            rescues.push((first_range, second_range, canonical.clone()));
+        }
+    }
+    if rescues.is_empty() {
+        return (first, Vec::new());
+    }
+    rescues.sort_by_key(|(range, _, _)| range.start);
+    let mut out = String::new();
+    let mut index = 0;
+    let mut taken = Vec::new();
+    for (first_range, second_range, canonical) in rescues {
+        for token in &first_tokens[index..first_range.start] {
+            out.push_str(&token.raw);
+            out.push_str(&token.trailing_ws);
+        }
+        let words: Vec<&str> = second_tokens[second_range.clone()].iter().map(|token| token.raw.as_str()).collect();
+        out.push_str(&words.join(" "));
+        let gap = first_range
+            .end
+            .checked_sub(1)
+            .filter(|last| *last >= first_range.start)
+            .map(|last| first_tokens[last].trailing_ws.as_str())
+            .or_else(|| second_range.end.checked_sub(1).map(|last| second_tokens[last].trailing_ws.as_str()))
+            .unwrap_or(" ");
+        out.push_str(if gap.is_empty() && first_range.end < first_tokens.len() { " " } else { gap });
+        index = first_range.end;
+        taken.push(canonical);
+    }
+    for token in &first_tokens[index..] {
+        out.push_str(&token.raw);
+        out.push_str(&token.trailing_ws);
+    }
+    (out.trim_end().to_string(), taken)
+}
+
+/// At most this many words beyond the term itself on either side of a rescue.
+const RESCUE_EXTRA_WORDS: usize = 2;
+
+/// Word pairs (first index, second index) of a longest common subsequence.
+fn aligned_pairs(first: &[String], second: &[String]) -> Vec<(usize, usize)> {
+    let (n, m) = (first.len(), second.len());
+    let mut table = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            table[i][j] = if first[i] == second[j] && !first[i].is_empty() {
+                table[i + 1][j + 1] + 1
+            } else {
+                table[i + 1][j].max(table[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j, mut pairs) = (0, 0, Vec::new());
+    while i < n && j < m {
+        if first[i] == second[j] && !first[i].is_empty() {
+            pairs.push((i, j));
+            i += 1;
+            j += 1;
+        } else if table[i + 1][j] >= table[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    pairs
+}
+
+/// The numbers in `text`, in order ("Paragraf 7" → ["7"]).
+fn digit_groups(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_ascii_digit())
+        .filter(|group| !group.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// A name: several words, each starting with a capital ("Emily Clarke",
+/// "Joaquín Herrera"), not a single German noun.
+fn is_name(term: &str) -> bool {
+    let words: Vec<&str> = term.split_whitespace().collect();
+    words.len() > 1 && words.iter().all(|word| word.chars().next().is_some_and(char::is_uppercase))
 }
 
 fn tokenize_with_whitespace(input: &str) -> Vec<TokenPart> {
@@ -1163,7 +1591,7 @@ mod tests {
             MatchMode::ExactOnly,
             true,
         )]);
-        let (corrected, decisions) = correct_segment_text_with_decisions("you tube", &matcher);
+        let (corrected, decisions) = correct_segment_text_with_decisions("you tube", &matcher, None);
         assert_eq!(corrected, "YouTube");
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].strategy, CorrectionStrategy::ExactAlias);
@@ -1178,7 +1606,7 @@ mod tests {
             true,
         )]);
         let (corrected, decisions) =
-            correct_segment_text_with_decisions("I want you to use it", &matcher);
+            correct_segment_text_with_decisions("I want you to use it", &matcher, None);
         assert_eq!(corrected, "I want you to use it");
         assert!(decisions.is_empty());
     }
@@ -1191,7 +1619,7 @@ mod tests {
             MatchMode::ExactAndFuzzy,
             false,
         )]);
-        let (corrected, decisions) = correct_segment_text_with_decisions("cloud opus", &matcher);
+        let (corrected, decisions) = correct_segment_text_with_decisions("cloud opus", &matcher, None);
         assert_eq!(corrected, "CloudOpus");
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].strategy, CorrectionStrategy::FuzzyAlias);
@@ -1206,7 +1634,7 @@ mod tests {
             MatchMode::ExactOnly,
             false,
         )]);
-        let (corrected, decisions) = correct_segment_text_with_decisions("obsidion", &matcher);
+        let (corrected, decisions) = correct_segment_text_with_decisions("obsidion", &matcher, None);
         assert_eq!(corrected, "obsidion");
         assert!(decisions.is_empty());
     }
@@ -1220,9 +1648,271 @@ mod tests {
             false,
         )]);
         let (corrected, decisions) =
-            correct_segment_text_with_decisions("I want you to use only cloud opus 4.6", &matcher);
+            correct_segment_text_with_decisions("I want you to use only cloud opus 4.6", &matcher, None);
         assert_eq!(corrected, "I want you to use only cloud opus 4.6");
         assert!(decisions.is_empty());
+    }
+
+    fn user_terms(canonicals: &[&str]) -> Vec<VocabularyTerm> {
+        canonicals
+            .iter()
+            .map(|canonical| make_term(canonical, &[], MatchMode::ExactAndFuzzy, false))
+            .collect()
+    }
+
+    /// Term rescue on a corpus: `RESCUE_TERMS` (one term per line),
+    /// `RESCUE_IN` (JSON lines {key, primary, secondary, language}),
+    /// `RESCUE_OUT` (JSON lines {key, text, rescued}).
+    #[test]
+    #[ignore]
+    fn rescue_terms_on_a_corpus() {
+        let terms: Vec<VocabularyTerm> = std::fs::read_to_string(std::env::var("RESCUE_TERMS").unwrap())
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| make_term(line.trim(), &[], MatchMode::ExactAndFuzzy, false))
+            .collect();
+        let mut out = String::new();
+        for line in std::fs::read_to_string(std::env::var("RESCUE_IN").unwrap()).unwrap().lines() {
+            let item: serde_json::Value = serde_json::from_str(line).unwrap();
+            let (text, rescued) = rescue_terms(
+                item["primary"].as_str().unwrap_or_default(),
+                item["secondary"].as_str().unwrap_or_default(),
+                &terms,
+                item["language"].as_str(),
+            );
+            out.push_str(&serde_json::json!({"key": item["key"], "text": text, "rescued": rescued}).to_string());
+            out.push('\n');
+        }
+        std::fs::write(std::env::var("RESCUE_OUT").unwrap(), out).unwrap();
+    }
+
+    #[test]
+    fn a_term_only_the_live_text_got_is_taken_into_the_final_text() {
+        let terms = vec![
+            make_term("EBITDA-Marge", &[], MatchMode::ExactAndFuzzy, false),
+            make_term("Siobhan Gallagher", &[], MatchMode::ExactAndFuzzy, false),
+        ];
+        let (text, rescued) = rescue_terms(
+            "Aber die EBDR-Marge liegt mit 8,5% nur unter unserem Ziel.",
+            "aber die EBITDA-Marge liegt mit 8,5 Prozent noch unter unserem Ziel",
+            &terms,
+            Some("de"),
+        );
+        assert_eq!(text, "Aber die EBITDA-Marge liegt mit 8,5% nur unter unserem Ziel.");
+        assert_eq!(rescued, ["EBITDA-Marge"]);
+        let (text, _) = rescue_terms(
+            "Please loop in Silvan Gallagher and the procurement team.",
+            "Please loop in Siobhan Gallagher and the procurement team.",
+            &terms,
+            Some("en"),
+        );
+        assert_eq!(text, "Please loop in Siobhan Gallagher and the procurement team.");
+    }
+
+    #[test]
+    fn a_rescue_needs_agreeing_words_around_it_and_little_to_replace() {
+        let terms = vec![make_term("EBITDA", &[], MatchMode::ExactAndFuzzy, false)];
+        // Already there: nothing changes.
+        let (text, rescued) = rescue_terms("Revenue and EBITDA grew.", "Revenue and EBITDA grew.", &terms, Some("en"));
+        assert_eq!((text.as_str(), rescued.len()), ("Revenue and EBITDA grew.", 0));
+        // Too much differs around it: the final text stays.
+        let (text, rescued) = rescue_terms(
+            "The board wants a forecast with a bit of a free cash flow.",
+            "The board wants a forecast with EBITDA, free cash flow.",
+            &terms,
+            Some("en"),
+        );
+        assert_eq!(rescued.len(), 0, "{text}");
+        // No terms: untouched.
+        assert_eq!(rescue_terms("Hallo.", "Hallo EBITDA.", &[], Some("de")).0, "Hallo.");
+    }
+
+    /// Near misses from Cohere's final text (plan: vocabulary for the final
+    /// text), and the guards that must still hold.
+    #[test]
+    fn near_misses_of_names_numbers_and_accents_are_fixed() {
+        let terms: Vec<VocabularyTerm> = ["Joaquín Herrera", "Emily Clarke", "Paragraf 7", "Release Branch", "ISO 26262"]
+            .iter()
+            .map(|term| make_term(term, &[], MatchMode::ExactAndFuzzy, false))
+            .collect();
+        let fix = |text: &str, language: &str| correct_segment_text_with_decisions(text, &build_matcher(&terms), Some(language)).0;
+        // Only the accent differs, in an English dictation.
+        assert_eq!(fix("Loop in Joaquin Herrera today.", "en"), "Loop in Joaquín Herrera today.");
+        // A name heard without its ending, in a German dictation.
+        assert_eq!(fix("Lade Emily Clark zum Kick-off ein.", "de"), "Lade Emily Clarke zum Kick-off ein.");
+        // A term with a number, where the same number was heard.
+        assert_eq!(fix("Bitte prüfe Paragraph 7 zur Haftung.", "de"), "Bitte prüfe Paragraf 7 zur Haftung.");
+        // Another number is not the term.
+        assert_eq!(fix("Bitte prüfe Paragraph 8 zur Haftung.", "de"), "Bitte prüfe Paragraph 8 zur Haftung.");
+        assert_eq!(fix("Das gilt nach ISO 26263.", "de"), "Das gilt nach ISO 26263.");
+        // A plural is still not made singular.
+        assert_eq!(fix("Wir mergen beide Release Branches.", "de"), "Wir mergen beide Release Branches.");
+    }
+
+    fn phonetic(text: &str, terms: &[VocabularyTerm], language: &str) -> String {
+        correct_segment_text_with_decisions(text, &build_matcher(terms), Some(language)).0
+    }
+
+    /// Misses from the owner's recordings (plan E3): the engines' spellings
+    /// of terms in the corpus.
+    /// Corrects transcripts with and without the phonetic stage, for the
+    /// plan E3 measurement: `E3_TERMS` (one term per line, all user terms),
+    /// `E3_IN` (JSON lines {key, text, language}), `E3_OUT`.
+    /// `cargo test --lib phonetic_stage_on_a_corpus -- --ignored`.
+    #[test]
+    #[ignore]
+    fn phonetic_stage_on_a_corpus() {
+        let terms: Vec<VocabularyTerm> = std::fs::read_to_string(std::env::var("E3_TERMS").unwrap())
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| make_term(line.trim(), &[], MatchMode::ExactAndFuzzy, false))
+            .collect();
+        let with = build_matcher(&terms);
+        let mut without = build_matcher(&terms);
+        without.phonetic.clear();
+        let mut out = String::new();
+        for line in std::fs::read_to_string(std::env::var("E3_IN").unwrap()).unwrap().lines() {
+            let item: serde_json::Value = serde_json::from_str(line).unwrap();
+            let text = item["text"].as_str().unwrap_or_default();
+            let language = item["language"].as_str();
+            let (plain, _) = correct_segment_text_with_decisions(text, &without, language);
+            let (phonetic, decisions) = correct_segment_text_with_decisions(text, &with, language);
+            let changes: Vec<String> = decisions
+                .iter()
+                .filter(|decision| decision.strategy == CorrectionStrategy::Phonetic)
+                .map(|decision| format!("{} -> {} ({:.3})", decision.original_span, decision.replacement, decision.score.unwrap_or(0.0)))
+                .collect();
+            out.push_str(&serde_json::json!({"key": item["key"], "plain": plain, "phonetic": phonetic, "changes": changes}).to_string());
+            out.push('\n');
+        }
+        std::fs::write(std::env::var("E3_OUT").unwrap(), out).unwrap();
+    }
+
+    fn learning_db() -> (std::path::PathBuf, Connection) {
+        let path = std::env::temp_dir().join(format!("murmela-learn-{}.sqlite", Uuid::new_v4()));
+        let connection = open_connection_by_path(&path).unwrap();
+        crate::storage::ensure_schema(&connection).unwrap();
+        (path, connection)
+    }
+
+    #[test]
+    fn learning_a_spelling_creates_a_term_and_then_adds_aliases() {
+        let (path, connection) = learning_db();
+        let term = learn_spelling_with(&connection, "Weisgerber", "Weißgerber").unwrap();
+        assert_eq!(term.canonical, "Weißgerber");
+        assert_eq!(term.match_mode, MatchMode::ExactAndFuzzy);
+        assert_eq!(term.aliases.iter().map(|a| a.alias.as_str()).collect::<Vec<_>>(), ["Weisgerber"]);
+        // A second heard spelling joins the same term.
+        let term = learn_spelling_with(&connection, "Weißgerba", " weißgerber ").unwrap();
+        let mut aliases: Vec<&str> = term.aliases.iter().map(|a| a.alias.as_str()).collect();
+        aliases.sort();
+        assert_eq!(aliases, ["Weisgerber", "Weißgerba"]);
+        // The same heard spelling twice changes nothing.
+        let again = learn_spelling_with(&connection, "Weisgerber", "Weißgerber").unwrap();
+        assert_eq!(again.aliases.len(), 2);
+        // And the next transcript is corrected.
+        let terms = list_vocabulary_terms_from_db_path(&path).unwrap();
+        let matcher = build_matcher(&terms);
+        assert_eq!(correct_segment_text_with_decisions("Frau Weisgerber kommt", &matcher, Some("de")).0, "Frau Weißgerber kommt");
+        drop(connection);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn learning_only_a_new_case_or_a_conflict_is_handled() {
+        let (path, connection) = learning_db();
+        let term = learn_spelling_with(&connection, "murmela", "Murmela").unwrap();
+        assert_eq!(term.canonical, "Murmela");
+        assert!(term.aliases.is_empty(), "a case change needs no alias");
+        learn_spelling_with(&connection, "Nordlich", "Nordlicht").unwrap();
+        // "Nordlich" already belongs to Nordlicht.
+        let error = learn_spelling_with(&connection, "Nordlich", "Nordland").unwrap_err();
+        assert!(error.to_string().starts_with("VOCABULARY_CONFLICT"), "{error}");
+        assert!(learn_spelling_with(&connection, "x", " ").is_err());
+        drop(connection);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn misheard_user_terms_are_respelled() {
+        let terms = user_terms(&[
+            "Weißgerber",
+            "Perzentil",
+            "Lefèvre",
+            "Joaquín Herrera",
+            "Siobhan Gallagher",
+            "Özdemir",
+            "Emily Clarke",
+            "Term Sheet",
+            "Release-Branch",
+            "Spritzgussserie",
+        ]);
+        assert_eq!(phonetic("Frau Dr. Weisgerber rechnet", &terms, "de"), "Frau Dr. Weißgerber rechnet");
+        // A German-spelled name is not forced into an English dictation.
+        assert_eq!(phonetic("ask Weisgerber", &terms, "en"), "ask Weisgerber");
+        assert_eq!(phonetic("Frau Weissgerber.", &terms, "de"), "Frau Weißgerber.");
+        assert_eq!(phonetic("das 95. percentil liegt", &terms, "de"), "das 95. Perzentil liegt");
+        assert_eq!(phonetic("Madame Lefebvre a dit", &terms, "fr"), "Madame Lefèvre a dit");
+        assert_eq!(phonetic("con Joaquin Herrera hoy", &terms, "es"), "con Joaquín Herrera hoy");
+        assert_eq!(phonetic("ask Sioban Gallagher about", &terms, "en"), "ask Siobhan Gallagher about");
+        // 2 of 7 letters differ: past the 25 % cap that keeps "latency" from
+        // becoming "Latenz". A known limit; an alias catches it.
+        assert_eq!(phonetic("Herr Östemir kommt", &terms, "de"), "Herr Östemir kommt");
+        assert_eq!(phonetic("from Emily Clark today", &terms, "en"), "from Emily Clarke today");
+        assert_eq!(phonetic("das Termsheet unterschreiben", &terms, "de"), "das Term Sheet unterschreiben");
+        // "Branche" is "Branch" plus a German ending, and a German word of its
+        // own: left alone.
+        assert_eq!(phonetic("auf den Release Branche", &terms, "de"), "auf den Release Branche");
+        assert_eq!(phonetic("auf den Release Branch", &terms, "de"), "auf den Release-Branch");
+        assert_eq!(phonetic("die Spritzkursserie startet", &terms, "de"), "die Spritzgussserie startet");
+    }
+
+    #[test]
+    fn ordinary_words_near_user_terms_stay() {
+        let terms = user_terms(&[
+            "Weißgerber", "Priya", "Perzentil", "Lenkungskreis", "Herrera", "déploiement", "Fürth",
+            "Latenz", "error rate", "booking", "Due Diligence", "connection pool", "Paragraf 7", "Nordlicht",
+        ]);
+        // Found by the corpus run (plan E3).
+        for (text, language) in [
+            ("the deployment failed", "en"),
+            ("Fourth, the budget", "en"),
+            ("the fourth quarter", "en"),
+            ("p99 latency rose", "en"),
+            ("error rates went up", "en"),
+            ("all bookings", "en"),
+            ("die Due Diligence läuft", "de"),
+            ("connection per second", "en"),
+            ("siehe Paragraph sieben", "de"),
+            // FLEURS, held out from tuning: the only false match in 31,009 words.
+            ("im nördlichen Teil", "de"),
+        ] {
+            assert_eq!(phonetic(text, &terms, language), text, "{text}");
+        }
+        for text in [
+            "das ist weniger wichtig",
+            "a prior agreement",
+            "the pattern holds",
+            "im Lenkungsausschuss",
+            "the error rate",
+            "here we are",
+        ] {
+            assert_eq!(phonetic(text, &terms, "en"), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn codes_numbers_builtins_and_exact_only_terms_are_never_respelled() {
+        let mut terms = user_terms(&["Nordlicht"]);
+        terms.push(make_term("Kubernetes", &[], MatchMode::ExactOnly, false));
+        terms.push(make_term("Murmela", &[], MatchMode::ExactAndFuzzy, true));
+        assert_eq!(phonetic("Projekt Nordlich2 startet", &terms, "de"), "Projekt Nordlich2 startet");
+        assert_eq!(phonetic("mail nordlich@example.com", &terms, "de"), "mail nordlich@example.com");
+        assert_eq!(phonetic("deploy to kubernetis", &terms, "en"), "deploy to kubernetis");
+        assert_eq!(phonetic("open murmella now", &terms, "en"), "open murmella now");
+        assert_eq!(phonetic("Projekt Nordlich startet", &terms, "de"), "Projekt Nordlicht startet");
     }
 
     #[test]

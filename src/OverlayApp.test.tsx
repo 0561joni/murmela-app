@@ -20,6 +20,16 @@ describe("Dictation overlay ordering", () => {
     view.unmount();
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
   });
+  it("names a changed microphone while Live dictation listens", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    const view = render(<OverlayApp />);
+    await act(async () => mocks.listener?.({ payload: { phase: "listening", sessionId: "mic", revision: 60, audioLevel: 0.2, streamingState: "listening", liveText: "", tentativeText: "" } }));
+    expect(screen.queryByText("Mic · AirPods Pro")).toBeNull();
+    await act(async () => mocks.listener?.({ payload: { phase: "listening", sessionId: "mic", revision: 61, audioLevel: 0.2, streamingState: "listening", liveText: "", tentativeText: "", statusText: "Mic · AirPods Pro" } }));
+    expect(screen.getByText("Mic · AirPods Pro")).toBeTruthy();
+    view.unmount();
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
   it("says why a dictation failed and shows neutral notices", async () => {
     Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
     const view = render(<OverlayApp />);

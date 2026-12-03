@@ -1,3 +1,4 @@
+import { FixWordArea } from "../components/FixWordArea";
 import { describeError } from "../lib/formatting";
 import { TranslationResult } from "../components/TranslationResult";
 import { retryDictationTranslation } from "../lib/translationApi";
@@ -733,7 +734,8 @@ export function ReviewWorkspace(props: Props) {
             </div>
             <p className="muted review-legend">
               “Likely” is a tentative match. “Uncertain” has no clear match. “+”
-              means overlapping speakers. Select passages to correct them.
+              means overlapping speakers. Select passages to correct them, or select
+              a misspelled word to teach your Dictionary its spelling.
             </p>
             {selected.size ? (
               <div className="review-selection" role="status">
@@ -758,18 +760,20 @@ export function ReviewWorkspace(props: Props) {
                 await refresh();
                 if (output.status !== "completed") throw new Error(output.errorMessage ?? "Translation failed.");
               } : undefined} /> : segments.length ? (
-              <VirtualPassages
-                ref={list}
-                segments={visibleSegments}
-                speakers={names}
-                manual={manual}
-                selected={selected}
-                activeId={activeId}
-                onSelect={onSelect}
-                onAssign={assignOne}
-                onSeek={onSeek}
-                onManualScroll={onManualScroll}
-              />
+              <FixWordArea>
+                <VirtualPassages
+                  ref={list}
+                  segments={visibleSegments}
+                  speakers={names}
+                  manual={manual}
+                  selected={selected}
+                  activeId={activeId}
+                  onSelect={onSelect}
+                  onAssign={assignOne}
+                  onSeek={onSeek}
+                  onManualScroll={onManualScroll}
+                />
+              </FixWordArea>
             ) : (
               <div className="surface review-empty">
                 {document.detail.plainText || "No speech was transcribed."}

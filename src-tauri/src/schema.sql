@@ -42,7 +42,14 @@ CREATE TABLE IF NOT EXISTS settings (
   quick_translate_ignored_apps TEXT NOT NULL DEFAULT 'com.apple.keychainaccess,com.apple.Passwords,com.1password.1password,com.agilebits.onepassword7',
   quick_translate_my_language TEXT NULL,
   quick_translate_last_target TEXT NULL,
-  quick_translate_save_history INTEGER NOT NULL DEFAULT 0
+  quick_translate_save_history INTEGER NOT NULL DEFAULT 0,
+  remove_fillers INTEGER NOT NULL DEFAULT 1,
+  paragraph_breaks INTEGER NOT NULL DEFAULT 1,
+  trailing_space INTEGER NOT NULL DEFAULT 0,
+  dictation_languages TEXT NOT NULL DEFAULT '',
+  live_pair_final_pass INTEGER NOT NULL DEFAULT 1,
+  history_retention_days INTEGER NOT NULL DEFAULT 0,
+  history_retention_all INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS transcripts (
@@ -193,6 +200,12 @@ CREATE TABLE IF NOT EXISTS dictation_stats (
   words INTEGER NOT NULL DEFAULT 0,
   dictations INTEGER NOT NULL DEFAULT 0,
   duration_ms INTEGER NOT NULL DEFAULT 0
+);
+
+-- Small values the app remembers between launches (the last microphone used).
+CREATE TABLE IF NOT EXISTS app_values (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
 );
 
 -- One-time steps that already ran (first-run setup).

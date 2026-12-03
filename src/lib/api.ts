@@ -63,9 +63,16 @@ const mockSettings: AppSettings = {
   saveHistory: true,
   soundsEnabled: true,
   volumeDuckingEnabled: true,
+  removeFillers: true,
+  paragraphBreaks: true,
+  trailingSpace: false,
   fileDiarizationEnabled: false,
   livePairChunkMs: 560,
   livePairKeepLoaded: true,
+  dictationLanguages: [],
+  livePairFinalPass: true,
+  historyRetentionDays: 0,
+  historyRetentionAll: false,
   pasteLastShortcut: "Ctrl+Alt+V",
   seriousMode: false,
   autoUpdateEnabled: true,
@@ -148,7 +155,7 @@ const mockDownloadableModels: DownloadableModel[] = [
     artifactCount: 6,
     capability: "asr",
     capabilities: {
-      supportedContexts: ["shortcut_dictation"],
+      supportedContexts: ["shortcut_dictation", "quick_dictate"],
       nativeDiarization: false,
       timestampedSegments: false,
       contextSupport: true,
@@ -157,6 +164,12 @@ const mockDownloadableModels: DownloadableModel[] = [
       streamingTranscription: true,
     },
   },
+  { id: "cohere-transcribe-q6-k", engine: "cohere_gguf", modelName: "Cohere Transcribe Q6_K",
+    description: "Makes Live dictation's final text more accurate.", sizeBytes: 1_972_524_544, profile: "accurate",
+    availability: "available", availabilityReason: null, installed: false,
+    requirements: "Apple Silicon · Live dictation · about 2 GB of memory while loaded · 14 languages", artifactCount: 1, capability: "asr",
+    capabilities: { supportedContexts: [], nativeDiarization: false, timestampedSegments: false, contextSupport: false,
+      languageControl: "automatic_only", maximumAudioDurationMs: null, streamingTranscription: false } },
   { id: "translategemma-12b-q6-k", engine: "llama.cpp-translation", modelName: "TranslateGemma 12B",
     description: "Best-quality offline translation for the Translate screen and for dictation.", sizeBytes: 9660827392, profile: "accurate",
     availability: "unsupported_platform", availabilityReason: "Use the Apple Silicon desktop app for local translation.",
@@ -229,6 +242,21 @@ const mockDownloadableModels: DownloadableModel[] = [
     capability: "asr",
   },
   {
+    id: "qwen3-asr-1.7b-q6-k",
+    engine: "qwen3_asr_gguf",
+    modelName: "Qwen3-ASR-1.7B-Q6_K",
+    description:
+      "High-quality multilingual and code-switch transcription with dictionary-aware spelling prompts. Runs on the Mac's graphics processor.",
+    sizeBytes: 1_692_554_208,
+    profile: "accurate",
+    availability: "available",
+    availabilityReason: null,
+    installed: false,
+    requirements: "Apple Silicon · about 0.5 GB of memory while loaded",
+    artifactCount: 1,
+    capability: "asr",
+  },
+  {
     id: "qwen3-asr-1.7b-bf16",
     engine: "qwen3_asr_c",
     modelName: "Qwen3-ASR-1.7B",
@@ -242,20 +270,21 @@ const mockDownloadableModels: DownloadableModel[] = [
     requirements: "macOS or Linux · 16 GB RAM recommended · CPU-only",
     artifactCount: 7,
     capability: "asr",
+    supersededBy: "qwen3-asr-1.7b-q6-k",
   },
   {
-    id: "moss-transcribe-diarize-0.9b-f16",
-    engine: "moss-transcribe-cpp",
-    modelName: "MOSS Transcribe + Diarize 0.9B F16",
+    id: "moss-transcribe-diarize-q8-0",
+    engine: "moss_gguf",
+    modelName: "MOSS-Transcribe-Diarize Q8_0",
     description:
-      "Long-form multilingual transcription with built-in speakers, timestamps, and vocabulary hotwords.",
-    sizeBytes: 1_833_647_104,
+      "Long-form transcription with built-in speaker identification, timestamps, and vocabulary hotwords. Runs on the Mac's graphics processor.",
+    sizeBytes: 986_900_160,
     profile: "accurate",
     availability: "available",
     availabilityReason: null,
     installed: false,
     requirements:
-      "CPU-only · up to 90 minutes · speaker identification built in",
+      "Apple Silicon · up to 90 minutes · speaker identification built in",
     artifactCount: 1,
     capability: "asr",
     capabilities: {
@@ -578,13 +607,6 @@ export async function startModelDownload(
     const current = mockModelDownloadStatuses.get(modelId);
     if (current?.state === "downloading") {
       return current;
-    }
-
-    const activeDownload = Array.from(mockModelDownloadStatuses.values()).find(
-      (status) => status.state === "downloading",
-    );
-    if (activeDownload) {
-      throw new Error("Another model download is already in progress.");
     }
 
     const totalBytes = model.sizeBytes;
@@ -1047,7 +1069,7 @@ export async function copyTextToClipboard(text: string): Promise<void> {
 
 export async function listInstalledModels(): Promise<InstalledModel[]> {
   if (!isTauriRuntime()) {
-    return mockModels;
+    return [...mockModels];
   }
   return invoke<InstalledModel[]>("list_installed_models");
 }
@@ -1370,10 +1392,53 @@ export async function getRecordingInputLevel(): Promise<number> {
   return invoke<number>("get_recording_input_level");
 }
 
+/** What the pill shows; the Dictate screen reads Live dictation's words from it. */
+export interface DictationOverlayText {
+  phase: string;
+  liveText?: string;
+  tentativeText?: string;
+}
+
+const mockOverlayListeners = new Set<(payload: DictationOverlayText) => void>();
+let mockLiveTimer: number | null = null;
+
+function emitMockOverlay(payload: DictationOverlayText) {
+  mockOverlayListeners.forEach((listener) => listener(payload));
+}
+
+function stopMockLiveText() {
+  if (mockLiveTimer !== null) window.clearInterval(mockLiveTimer);
+  mockLiveTimer = null;
+  emitMockOverlay({ phase: "hidden", liveText: "", tentativeText: "" });
+}
+
+export async function listenDictationOverlay(
+  handler: (payload: DictationOverlayText) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    mockOverlayListeners.add(handler);
+    return () => {
+      mockOverlayListeners.delete(handler);
+    };
+  }
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<DictationOverlayText>("quick-dictation-overlay", ({ payload }) => handler(payload));
+}
+
 export async function startRecordingSession(
   feedback = true,
 ): Promise<RecordingStatusResponse> {
   if (!isTauriRuntime()) {
+    // The record button on Live dictation streams its words (browser stand-in).
+    if (feedback && mockSettings.quickDictateSelectedModelId === "live-pair") {
+      const words = MOCK_APP_DICTATION.split(" ");
+      let heard = 0;
+      if (mockLiveTimer !== null) window.clearInterval(mockLiveTimer);
+      mockLiveTimer = window.setInterval(() => {
+        if (heard < words.length) heard += 1;
+        emitMockOverlay({ phase: "listening", liveText: words.slice(0, heard).join(" "), tentativeText: "" });
+      }, 320);
+    }
     mockRecordingStartedAt = Date.now();
     mockRecordingAccumulatedMs = 0;
     mockRecordingStatus = {
@@ -1396,6 +1461,7 @@ export async function startRecordingSession(
 
 export async function stopRecordingSession(): Promise<RecordingResult> {
   if (!isTauriRuntime()) {
+    stopMockLiveText();
     const durationMs =
       mockRecordingStatus.state === "listening"
         ? mockRecordingAccumulatedMs + (Date.now() - mockRecordingStartedAt)
@@ -1426,6 +1492,7 @@ export async function stopRecordingSession(): Promise<RecordingResult> {
 
 export async function cancelRecordingSession(): Promise<RecordingStatusResponse> {
   if (!isTauriRuntime()) {
+    stopMockLiveText();
     mockRecordingAccumulatedMs = 0;
     mockRecordingStatus = {
       ...mockRecordingStatus,
@@ -1816,6 +1883,14 @@ export async function listenUpdateStatus(handler: (status: UpdateStatus) => void
 }
 
 /** Open the OS pane where the user grants Accessibility access (macOS). */
+/** What System Settings calls the paste permission on this macOS (renamed in macOS 27). */
+export async function getControlPermissionName(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return "Accessibility";
+  }
+  return invoke<string>("control_permission_name");
+}
+
 export async function openAccessibilitySettings(): Promise<void> {
   if (!isTauriRuntime()) {
     return;
@@ -1988,6 +2063,33 @@ export async function listVocabularyTerms(): Promise<VocabularyTerm[]> {
     return [...mockVocabularyTerms];
   }
   return invoke<VocabularyTerm[]>("list_vocabulary_terms");
+}
+
+/**
+ * "Always write it as …" (plan E5): adds `heard` as an alias of the term
+ * spelled `wanted`, creating that term when it does not exist yet.
+ */
+export async function learnVocabularySpelling(
+  heard: string,
+  wanted: string,
+): Promise<VocabularyTerm> {
+  if (!isTauriRuntime()) {
+    const key = wanted.trim().toLowerCase();
+    const existing = mockVocabularyTerms.find((term) => term.normalizedCanonical === key);
+    const alias = { id: crypto.randomUUID(), alias: heard.trim(), normalizedAlias: heard.trim().toLowerCase() };
+    if (existing) {
+      if (alias.normalizedAlias !== key && !existing.aliases.some((item) => item.normalizedAlias === alias.normalizedAlias)) {
+        existing.aliases.push(alias);
+      }
+      return existing;
+    }
+    return createVocabularyTerm({
+      canonical: wanted.trim(),
+      aliases: alias.normalizedAlias === key ? [] : [heard.trim()],
+      matchMode: "exact_and_fuzzy",
+    });
+  }
+  return invoke<VocabularyTerm>("learn_vocabulary_spelling", { heard, wanted });
 }
 
 export async function createVocabularyTerm(

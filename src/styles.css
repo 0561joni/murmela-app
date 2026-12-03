@@ -307,7 +307,8 @@ svg {
 .toast-chip,
 .model-picker-panel,
 .alternatives-menu,
-.help-popover {
+.help-popover,
+.fix-word-popover {
   background: var(--glass-bg-strong);
   -webkit-backdrop-filter: var(--glass-filter-strong);
   backdrop-filter: var(--glass-filter-strong);
@@ -1353,6 +1354,22 @@ html.native-vibrancy .sidebar {
 .dictate-readout .state-label {
   padding-left: var(--space-3);
   border-left: 1px solid var(--color-divider);
+}
+/* Live dictation's words under the record button, newest at the bottom. */
+.dictate-live {
+  display: flex;
+  flex-direction: column-reverse;
+  width: min(100%, 560px);
+  max-height: 7.5em;
+  overflow-y: auto;
+  text-align: center;
+}
+.dictate-live p {
+  margin: 0;
+}
+.dictate-live-text {
+  color: var(--color-text);
+  line-height: 1.5;
 }
 .voice-meter {
   display: flex;
@@ -2723,6 +2740,17 @@ summary {
   color: var(--color-text);
   font-weight: var(--weight-medium);
 }
+.feedback-diagnostics {
+  max-height: 180px;
+  overflow: auto;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background: var(--color-subtle);
+  font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: pre-wrap;
+  user-select: text;
+}
 .feedback-privacy {
   font: var(--text-small);
 }
@@ -2827,16 +2855,6 @@ summary {
 .downloads-accordion-copy {
   display: grid;
   gap: 4px;
-}
-.record-engine {
-  display: grid;
-  gap: var(--space-2);
-  margin-top: var(--space-3);
-  padding-top: var(--space-2);
-  border-top: 1px solid var(--color-divider);
-}
-.record-engine-toggle {
-  padding: var(--space-2) var(--space-3);
 }
 .downloads-chevron svg {
   width: 16px;
@@ -4359,6 +4377,9 @@ html.overlay-window body {
   white-space: nowrap;
 }
 /* ---------- Translation alternatives ---------- */
+.cohere-pointer {
+  margin: var(--space-3) 0 0;
+}
 .link-button {
   display: inline;
   min-height: 0;
@@ -4958,4 +4979,29 @@ html.overlay-window body {
 }
 .quick-translate-apps li.is-missing span {
   color: var(--color-text-muted);
+}
+
+/* ---------- "Always write it as …" (plan E5) ---------- */
+.fix-word-area {
+  position: relative;
+}
+.fix-word-popover {
+  position: absolute;
+  z-index: 20;
+  max-width: min(360px, 100%);
+  padding: var(--space-2);
+  border-radius: var(--radius-lg);
+}
+.fix-word-popover form {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-1);
+}
+.fix-word-popover .field-stack span {
+  font: var(--text-small);
+  color: var(--color-text-2);
+}
+.fix-word-saved {
+  margin-top: var(--space-2);
+  font: var(--text-small);
 }

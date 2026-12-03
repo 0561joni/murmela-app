@@ -22,6 +22,7 @@ const api = vi.hoisted(() => ({
 }));
 
 vi.mock("../lib/api", () => ({
+  getControlPermissionName: vi.fn(async () => "Accessibility"),
   listDownloadableModels: vi.fn(async () => api.catalog),
   getModelsFreeSpace: vi.fn(async () => api.freeSpace),
   getModelDownloadStatuses: vi.fn(async () => []),
@@ -82,11 +83,11 @@ const livePair = asr("live-pair", "Live pair · Nemotron + Parakeet", 1_400_000_
     streamingTranscription: true,
   },
 });
-const qwen = asr("qwen3-asr-1.7b-bf16", "Qwen3-ASR-1.7B", 4_700_000_000);
+const qwen = asr("qwen3-asr-1.7b-q6-k", "Qwen3-ASR-1.7B-Q6_K", 1_692_554_208);
 const whisper = asr("ggml-large-v3-turbo-q5_0-bin", "ggml-large-v3-turbo-q5_0.bin", 574_000_000);
 const gemma4b = asr("translategemma-4b-q6-k", "TranslateGemma 4B", 3_190_755_840, { capability: "translation" });
 const gemma12b = asr("translategemma-12b-q6-k", "TranslateGemma 12B", 9_660_827_392, { capability: "translation" });
-const moss = asr("moss-transcribe-diarize-0.9b-f16", "MOSS Transcribe + Diarize 0.9B F16", 1_800_000_000);
+const moss = asr("moss-transcribe-diarize-q8-0", "MOSS-Transcribe-Diarize Q8_0", 986_900_160);
 
 const readiness: DictationReadiness = {
   hasModel: false,
@@ -141,6 +142,7 @@ async function passNeeds() {
 
 describe("FirstRunSetup", () => {
   beforeEach(() => {
+    window.localStorage.clear();
     api.catalog = [whisper, moss, qwen, livePair];
     api.freeSpace = 50_000_000_000;
     api.listener = null;
@@ -195,6 +197,60 @@ describe("FirstRunSetup", () => {
     await waitFor(() => expect(current.onUseModel).toHaveBeenCalledWith(livePair.id));
   });
 
+  it("resumes at its step after Murmela quit midway and finishes the download it started", async () => {
+    const first = render(<FirstRunSetup {...props()} />);
+    fireEvent.click(await screen.findByRole("button", { name: /^Download .+ and continue$/ }));
+    await waitFor(() => expect(api.startModelDownload).toHaveBeenCalledWith(livePair.id));
+    fireEvent.click(await screen.findByRole("button", { name: /^No, just dictate/ }));
+    expect(await screen.findByRole("heading", { name: "Let Murmela listen and type" })).toBeTruthy();
+    // Murmela quits to let the user grant a permission.
+    first.unmount();
+    api.startModelDownload.mockClear();
+
+    render(<FirstRunSetup {...props()} />);
+    expect(await screen.findByRole("heading", { name: "Let Murmela listen and type" })).toBeTruthy();
+    expect(screen.getByText(/Step 3 of 4/)).toBeTruthy();
+    // The engine it had started downloading goes on.
+    await waitFor(() => expect(api.startModelDownload).toHaveBeenCalledWith(livePair.id));
+    expect(api.startModelDownload).toHaveBeenCalledTimes(1);
+    // Back still leads through the earlier steps.
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(await screen.findByRole("heading", { name: "Translate as you speak" })).toBeTruthy();
+  });
+
+  it("keeps resumed translation choices and does not download an installed engine again", async () => {
+    api.catalog = [whisper, moss, qwen, { ...livePair, installed: true }, gemma4b];
+    window.localStorage.setItem(
+      "murmela:first-run-progress",
+      JSON.stringify({
+        step: 1,
+        committedId: livePair.id,
+        wantsTranslation: true,
+        languages: ["en"],
+        translationModelId: gemma4b.id,
+        downloadIds: [livePair.id],
+      }),
+    );
+    render(<FirstRunSetup {...props()} />);
+    expect(await screen.findByRole("heading", { name: "Translate as you speak" })).toBeTruthy();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(api.startModelDownload).not.toHaveBeenCalled();
+    expect(screen.getByText(/Step 2 of 4/)).toBeTruthy();
+  });
+
+  it("starts from the beginning when the saved progress is unreadable", async () => {
+    window.localStorage.setItem("murmela:first-run-progress", "{not json");
+    render(<FirstRunSetup {...props()} />);
+    expect(await screen.findByRole("heading", { name: "What Murmela needs" })).toBeTruthy();
+  });
+
+  it("helps pick an engine with waits and languages", async () => {
+    render(<FirstRunSetup {...props()} />);
+    const engines = await screen.findByRole("group", { name: "Speech engines to download" });
+    expect(screen.getByText(/Not sure\? Keep the recommended one\./)).toBeTruthy();
+    expect(within(engines).getByText("Text ready in about 0.2 s")).toBeTruthy();
+  });
+
   it("preselects a smaller engine when the recommended one does not fit", async () => {
     api.freeSpace = 2_000_000_000;
     render(<FirstRunSetup {...props()} />);
@@ -212,6 +268,7 @@ describe("FirstRunSetup", () => {
     render(<FirstRunSetup {...current} />);
     const engines = await screen.findByRole("group", { name: "Speech engines to download" });
     await waitFor(() => expect((within(engines).getByDisplayValue(livePair.id) as HTMLInputElement).checked).toBe(true));
+    fireEvent.click(screen.getByRole("button", { name: "Show Whisper Turbo" }));
     fireEvent.click(within(engines).getByDisplayValue(whisper.id));
     expect(engines.textContent).toContain("Used for dictation");
     // 1.4 GB + 574 MB, added up.
@@ -240,13 +297,25 @@ describe("FirstRunSetup", () => {
   });
 
   it("only offers engines that still fit next to the ticked ones", async () => {
-    // Room for Live dictation (1.4 GB) and Whisper (0.6 GB), not also Qwen (4.7 GB).
-    api.freeSpace = 4_500_000_000;
+    // Room for Live dictation (1.4 GB) and Whisper (0.6 GB) with 1 GB headroom,
+    // not also Qwen (1.7 GB).
+    api.freeSpace = 3_500_000_000;
     render(<FirstRunSetup {...props()} />);
     const engines = await screen.findByRole("group", { name: "Speech engines to download" });
     await waitFor(() => expect((within(engines).getByDisplayValue(livePair.id) as HTMLInputElement).checked).toBe(true));
     expect((within(engines).getByDisplayValue(qwen.id) as HTMLInputElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Show Whisper Turbo" }));
     expect((within(engines).getByDisplayValue(whisper.id) as HTMLInputElement).disabled).toBe(false);
+  });
+
+  it("offers Whisper Turbo only for another language", async () => {
+    render(<FirstRunSetup {...props()} />);
+    const engines = await screen.findByRole("group", { name: "Speech engines to download" });
+    await waitFor(() => expect((within(engines).getByDisplayValue(livePair.id) as HTMLInputElement).checked).toBe(true));
+    expect(within(engines).queryByDisplayValue(whisper.id)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Show Whisper Turbo" }));
+    expect(within(engines).getByDisplayValue(whisper.id)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Show Whisper Turbo" })).toBeNull();
   });
 
   it("queues the translation engine behind the speech engine", async () => {
@@ -378,6 +447,34 @@ describe("FirstRunSetup", () => {
     expect(current.onResolveAccessibility).toHaveBeenCalled();
   });
 
+  it("offers to open Murmela at login, off until the user asks", async () => {
+    api.catalog = [{ ...qwen, installed: true }];
+    const current = props();
+    const { rerender } = render(<FirstRunSetup {...current} />);
+    await passNeeds();
+    fireEvent.click(await screen.findByRole("button", { name: /No, just dictate/ }));
+    expect(await screen.findByText(/^Optional\. Murmela waits in the menu bar/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Open at login" }));
+    expect(current.onSaveSettings).toHaveBeenCalledWith({ launchAtLoginEnabled: true });
+    rerender(<FirstRunSetup {...current} settings={{ launchAtLoginEnabled: true } as FirstRunSetupProps["settings"]} />);
+    expect(await screen.findByText(/^On\. Your dictation key works/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Open at login" })).toBeNull();
+  });
+
+  it("offers Right Option when the dictation key is fn", async () => {
+    api.catalog = [{ ...qwen, installed: true }];
+    const current = props({
+      readiness: { ...readiness, shortcutModelReady: true, microphone: "granted" },
+      quickStatus: quick({ registeredShortcut: "Fn" }),
+    });
+    render(<FirstRunSetup {...current} />);
+    await passNeeds();
+    fireEvent.click(await screen.findByRole("button", { name: /No, just dictate/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Continue" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Use Right ⌥ instead" }));
+    expect(current.onSaveSettings).toHaveBeenCalledWith({ shortcut: "RightAlt" });
+  });
+
   it("celebrates the first dictation made after the try step opened", async () => {
     api.catalog = [{ ...qwen, installed: true }];
     const current = props({
@@ -481,8 +578,12 @@ describe("FirstRunSetup", () => {
       />,
     );
     await waitFor(() => expect(items()).toEqual(["is-done", "is-done", "is-active"]));
-    // The paste did not reach the box, so the words are put there directly.
-    expect((screen.getByRole("textbox", { name: "Try dictation here" }) as HTMLTextAreaElement).value).toBe("Hallo");
+    // A paste was sent but never reached the box: say so instead of filling it in,
+    // since this step is there to prove that pasting works.
+    expect(
+      await screen.findByText(/pasted into whatever had the cursor, not this box/, undefined, { timeout: 2000 }),
+    ).toBeTruthy();
+    expect((screen.getByRole("textbox", { name: "Try dictation here" }) as HTMLTextAreaElement).value).toBe("");
     // A second later the status returns to idle; the step stays done.
     rerender(
       <FirstRunSetup

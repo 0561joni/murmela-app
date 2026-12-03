@@ -95,11 +95,22 @@ function licenceText(directory, licenseFile, spdx, holders) {
   return `Licence: ${spdx ?? "not declared"}. The package ships no licence file; see https://spdx.org/licenses/${encodeURIComponent((spdx ?? "").split(/\s+/)[0])}.html`;
 }
 
+/** The app and the native helpers built from their own Cargo workspaces. */
+const RUST_MANIFESTS = ["src-tauri/Cargo.toml", "workers/transcribe/Cargo.toml"];
+
 function rustPackages() {
+  const all = new Map();
+  for (const manifest of RUST_MANIFESTS) {
+    for (const pkg of rustPackagesOf(manifest)) all.set(pkg.label, pkg);
+  }
+  return [...all.values()];
+}
+
+function rustPackagesOf(manifest) {
   // The notices describe the build being made, so only this platform's crates count.
   const host = execFileSync("rustc", ["-vV"], { encoding: "utf8" }).match(/^host: (.+)$/m)[1];
   const metadata = JSON.parse(
-    execFileSync("cargo", ["metadata", "--format-version", "1", "--filter-platform", host, "--manifest-path", join(root, "src-tauri/Cargo.toml")], {
+    execFileSync("cargo", ["metadata", "--format-version", "1", "--filter-platform", host, "--manifest-path", join(root, manifest)], {
       maxBuffer: 256 * 1024 * 1024,
       encoding: "utf8",
     }),

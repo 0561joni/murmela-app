@@ -398,11 +398,15 @@ pub fn decode_wav_file(path: &Path) -> Result<PreparedAudio> {
 }
 
 pub fn normalize_audio(samples: &[f32], sample_rate_hz: u32, channels: u16) -> PreparedAudio {
-    let mono = mix_to_mono(samples, channels);
-    let resampled = if sample_rate_hz == TARGET_SAMPLE_RATE_HZ {
-        mono
+    let mono = mix_to_mono(samples, sample_rate_hz, channels);
+    let resampled = if sample_rate_hz == TARGET_SAMPLE_RATE_HZ || sample_rate_hz == 0 {
+        mono.into_iter().map(on_16_bit_grid).collect()
     } else {
-        resample_linear(&mono, sample_rate_hz, TARGET_SAMPLE_RATE_HZ)
+        let mut resampler = SincResampler::new(sample_rate_hz);
+        for sample in mono {
+            resampler.push(sample);
+        }
+        resampler.finish()
     };
     PreparedAudio {
         sample_rate_hz: TARGET_SAMPLE_RATE_HZ,
@@ -431,38 +435,281 @@ pub fn write_wav(path: &Path, audio: &PreparedAudio) -> Result<()> {
     Ok(())
 }
 
-fn mix_to_mono(samples: &[f32], channels: u16) -> Vec<f32> {
+/// Same rule as the streaming path (`StreamingNormalizer`), so a recording
+/// and its live stream get identical samples.
+fn mix_to_mono(samples: &[f32], sample_rate_hz: u32, channels: u16) -> Vec<f32> {
     if channels <= 1 {
         return samples.to_vec();
     }
-    let channels = channels as usize;
+    let mut chooser = ChannelChooser::new(sample_rate_hz, channels as usize);
     samples
-        .chunks(channels)
-        .map(|frame| frame.iter().copied().sum::<f32>() / frame.len() as f32)
+        .chunks(channels as usize)
+        .map(|frame| chooser.mix(frame))
         .collect()
 }
 
-fn resample_linear(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
-    if samples.is_empty() || from_rate == 0 || from_rate == to_rate {
-        return samples.to_vec();
+/// One input carries the voice when it is this many times stronger (in
+/// energy, about 9 dB) than the others on average: an audio interface with a
+/// single microphone plugged in. Averaging would divide that voice by the
+/// number of inputs (and mix in whatever the others pick up).
+const DOMINANT_CHANNEL_RATIO: f64 = 8.0;
+
+/// The channel that alone carries the signal, if any. Stereo microphones and
+/// stereo files have similar channels and keep the average.
+fn dominant_channel(energy: &[f64]) -> Option<usize> {
+    if energy.len() < 2 {
+        return None;
     }
-    let ratio = to_rate as f64 / from_rate as f64;
-    let target_len = ((samples.len() as f64) * ratio).round() as usize;
-    if target_len <= 1 {
-        return samples.to_vec();
+    let (index, &loudest) = energy
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))?;
+    if loudest <= 0.0 {
+        return None;
+    }
+    let others = (energy.iter().sum::<f64>() - loudest) / (energy.len() - 1) as f64;
+    (loudest >= others * DOMINANT_CHANNEL_RATIO).then_some(index)
+}
+
+fn mix_frame(frame: &[f32], choice: Option<usize>) -> f32 {
+    match choice.and_then(|index| frame.get(index)) {
+        Some(sample) => *sample,
+        None => frame.iter().copied().sum::<f32>() / frame.len().max(1) as f32,
+    }
+}
+
+/// Picks the channel for a stream: averages until about half a second of
+/// sound (not digital silence) has been heard, then keeps one decision.
+struct ChannelChooser {
+    energy: Vec<f64>,
+    heard_frames: usize,
+    decide_after: usize,
+    choice: Option<Option<usize>>,
+}
+
+impl ChannelChooser {
+    fn new(rate: u32, channels: usize) -> Self {
+        Self {
+            energy: vec![0.0; channels],
+            heard_frames: 0,
+            decide_after: (rate / 2) as usize,
+            choice: (channels < 2).then_some(None),
+        }
     }
 
-    let mut output = Vec::with_capacity(target_len);
-    for index in 0..target_len {
-        let source_position = index as f64 / ratio;
-        let left_index = source_position.floor() as usize;
-        let right_index = (left_index + 1).min(samples.len().saturating_sub(1));
-        let fraction = (source_position - left_index as f64) as f32;
-        let left = samples[left_index];
-        let right = samples[right_index];
-        output.push(left + (right - left) * fraction);
+    fn mix(&mut self, frame: &[f32]) -> f32 {
+        if let Some(choice) = self.choice {
+            return mix_frame(frame, choice);
+        }
+        if frame.iter().any(|sample| sample.abs() > 1e-4) {
+            for (sum, sample) in self.energy.iter_mut().zip(frame) {
+                *sum += (*sample as f64) * (*sample as f64);
+            }
+            self.heard_frames += 1;
+            if self.heard_frames >= self.decide_after {
+                let choice = dominant_channel(&self.energy);
+                if let Some(index) = choice {
+                    eprintln!("[audio] input {} of {} carries the voice; using it alone", index + 1, frame.len());
+                }
+                self.choice = Some(choice);
+            }
+        }
+        mix_frame(frame, None)
     }
-    output
+}
+
+/// Rounds a sample to the 16-bit grid, the precision of the saved
+/// recording. The live pair's worker reads samples as JSON numbers and ran
+/// about 50 % slower on full-precision floats (plan E2, measured); 16-bit
+/// keeps about 96 dB of range, far below any microphone's noise.
+fn on_16_bit_grid(sample: f32) -> f32 {
+    (sample.clamp(-1.0, 1.0) * 32_768.0).round() / 32_768.0
+}
+
+/// Band-limited resampling to 16 kHz (plan E2). Linear interpolation let
+/// everything between 8 and 24 kHz of a 48 kHz microphone fold back into the
+/// speech band, only 7–14 dB below the voice. This is a Kaiser-windowed sinc:
+/// symmetric, so the output keeps the timing and the length of the linear
+/// version, and a sample is final once the input reaches past its window.
+/// `normalize_audio` and `StreamingNormalizer` share it, so a recording and
+/// its live stream get identical samples.
+struct SincResampler {
+    /// Output samples per input sample.
+    ratio: f64,
+    kernel: SincKernel,
+    /// Input samples still needed; `source[0]` is input sample `offset`.
+    source: std::collections::VecDeque<f32>,
+    offset: usize,
+    frames: usize,
+    first: f32,
+    samples: Vec<f32>,
+    /// Inputs while the whole file would give at most one output sample:
+    /// kept as they are, like the linear version did.
+    tiny: Vec<f32>,
+}
+
+/// The windowed sinc, tabulated over the distance from the output position
+/// in input samples.
+struct SincKernel {
+    /// Reach on each side, in input samples.
+    half_width: f64,
+    table: Vec<f32>,
+}
+
+/// Zero crossings of the low-pass on each side, the cut-off as a share of
+/// the lower Nyquist frequency, and the Kaiser window's shape: with these, a
+/// 10 kHz tone recorded at 48 kHz ends up more than 60 dB down.
+const SINC_ZERO_CROSSINGS: f64 = 16.0;
+const SINC_ROLLOFF: f64 = 0.94;
+const SINC_KAISER_BETA: f64 = 8.0;
+const SINC_TABLE_STEPS: f64 = 512.0;
+
+impl SincKernel {
+    fn new(ratio: f64) -> Self {
+        let cutoff = SINC_ROLLOFF * ratio.min(1.0);
+        let half_width = SINC_ZERO_CROSSINGS / cutoff;
+        let size = (half_width * SINC_TABLE_STEPS).ceil() as usize + 2;
+        let norm = bessel_i0(SINC_KAISER_BETA);
+        let table = (0..size)
+            .map(|index| {
+                let t = index as f64 / SINC_TABLE_STEPS;
+                let x = t / half_width;
+                if x >= 1.0 {
+                    return 0.0;
+                }
+                let window = bessel_i0(SINC_KAISER_BETA * (1.0 - x * x).sqrt()) / norm;
+                let arg = std::f64::consts::PI * cutoff * t;
+                let sinc = if arg == 0.0 { 1.0 } else { arg.sin() / arg };
+                (cutoff * sinc * window) as f32
+            })
+            .collect();
+        Self { half_width, table }
+    }
+
+    fn at(&self, distance: f64) -> f64 {
+        let position = distance.abs() * SINC_TABLE_STEPS;
+        let index = position.floor() as usize;
+        let (Some(&low), Some(&high)) = (self.table.get(index), self.table.get(index + 1)) else {
+            return 0.0;
+        };
+        let fraction = position - index as f64;
+        low as f64 + (high as f64 - low as f64) * fraction
+    }
+}
+
+/// Modified Bessel function of the first kind, order zero (Kaiser window).
+fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    let half = x / 2.0;
+    for k in 1..64 {
+        term *= half / k as f64;
+        let squared = term * term;
+        sum += squared;
+        if squared < sum * 1e-17 {
+            break;
+        }
+    }
+    sum
+}
+
+impl SincResampler {
+    fn new(rate: u32) -> Self {
+        let ratio = TARGET_SAMPLE_RATE_HZ as f64 / rate as f64;
+        Self {
+            ratio,
+            kernel: SincKernel::new(ratio),
+            source: std::collections::VecDeque::new(),
+            offset: 0,
+            frames: 0,
+            first: 0.0,
+            samples: Vec::new(),
+            tiny: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, sample: f32) {
+        if self.frames == 0 {
+            self.first = sample;
+        }
+        if (self.frames as f64 * self.ratio).round() <= 1.0 {
+            self.tiny.push(on_16_bit_grid(sample));
+        } else {
+            self.tiny.clear();
+        }
+        self.source.push_back(sample);
+        self.frames += 1;
+        // Every output whose window lies inside the input so far is final.
+        loop {
+            let position = self.samples.len() as f64 / self.ratio;
+            if (position + self.kernel.half_width).floor() as usize >= self.frames {
+                break;
+            }
+            let value = self.output_at(position, None);
+            self.samples.push(value);
+        }
+        // Drop input no later output reaches.
+        let next = self.samples.len() as f64 / self.ratio;
+        let keep_from = (next - self.kernel.half_width).floor().max(0.0) as usize;
+        while self.offset < keep_from && !self.source.is_empty() {
+            self.source.pop_front();
+            self.offset += 1;
+        }
+    }
+
+    /// The output at `position` (in input samples). Before the start the
+    /// first sample repeats; past the end, `last` (once the input is complete).
+    fn output_at(&self, position: f64, last: Option<f32>) -> f32 {
+        let from = (position - self.kernel.half_width).ceil() as i64;
+        let to = (position + self.kernel.half_width).floor() as i64;
+        let mut sum = 0.0_f64;
+        let mut weights = 0.0_f64;
+        for index in from..=to {
+            let weight = self.kernel.at(position - index as f64);
+            if weight == 0.0 {
+                continue;
+            }
+            let value = if index < 0 {
+                self.first
+            } else if index as usize >= self.frames {
+                last.unwrap_or(self.first)
+            } else {
+                self.source
+                    .get(index as usize - self.offset)
+                    .copied()
+                    .unwrap_or(self.first)
+            };
+            sum += value as f64 * weight;
+            weights += weight;
+        }
+        if weights == 0.0 {
+            return 0.0;
+        }
+        on_16_bit_grid((sum / weights) as f32)
+    }
+
+    /// The samples that will not change any more.
+    fn stable(&self) -> &[f32] {
+        if (self.frames as f64 * self.ratio).round() <= 1.0 {
+            return &[];
+        }
+        &self.samples
+    }
+
+    fn finish(mut self) -> Vec<f32> {
+        let target = (self.frames as f64 * self.ratio).round() as usize;
+        if target <= 1 {
+            return self.tiny;
+        }
+        let last = self.source.back().copied().unwrap_or(self.first);
+        while self.samples.len() < target {
+            let position = self.samples.len() as f64 / self.ratio;
+            let value = self.output_at(position, Some(last));
+            self.samples.push(value);
+        }
+        self.samples.truncate(target);
+        self.samples
+    }
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
@@ -699,17 +946,17 @@ pub fn prepare_job_audio(source: &str, temp_dir: &Path) -> Result<PreparedJobAud
 }
 
 // Normalize packet-by-packet: only the final 16 kHz mono buffer is retained.
-// A carried frame and sample keep interpolation identical across packet edges.
+// The resampler keeps just the input its next outputs still reach, so packet
+// edges change nothing.
 pub(crate) struct StreamingNormalizer {
     rate: u32,
     channels: usize,
-    ratio: f64,
     frames: usize,
-    sum: f32,
-    channel_count: usize,
-    previous: f32,
+    frame: Vec<f32>,
+    chooser: ChannelChooser,
+    /// None at 16 kHz: samples pass through.
+    resampler: Option<SincResampler>,
     samples: Vec<f32>,
-    tiny: Vec<f32>,
 }
 impl StreamingNormalizer {
     pub(crate) fn new(rate: u32, channels: u16) -> Result<Self> {
@@ -719,77 +966,55 @@ impl StreamingNormalizer {
         Ok(Self {
             rate,
             channels: channels as usize,
-            ratio: TARGET_SAMPLE_RATE_HZ as f64 / rate as f64,
             frames: 0,
-            sum: 0.0,
-            channel_count: 0,
-            previous: 0.0,
+            frame: Vec::with_capacity(channels as usize),
+            chooser: ChannelChooser::new(rate, channels as usize),
+            resampler: (rate != TARGET_SAMPLE_RATE_HZ).then(|| SincResampler::new(rate)),
             samples: Vec::new(),
-            tiny: Vec::new(),
         })
     }
     pub(crate) fn push(&mut self, interleaved: &[f32]) -> Result<()> {
         for sample in interleaved {
-            self.sum += *sample;
-            self.channel_count += 1;
-            if self.channel_count == self.channels {
+            self.frame.push(*sample);
+            if self.frame.len() == self.channels {
                 self.frame()?;
             }
         }
         Ok(())
     }
     fn frame(&mut self) -> Result<()> {
-        let sample = self.sum / self.channel_count as f32;
-        self.sum = 0.0;
-        self.channel_count = 0;
+        let sample = self.chooser.mix(&self.frame);
+        self.frame.clear();
         if (self.frames as u64) * 1000 / self.rate as u64 > MAX_AUDIO_DURATION_MS as u64 {
             return Err(anyhow!("Audio exceeds the six-hour duration limit."));
         }
-        if (self.frames as f64 * self.ratio).round() <= 1.0 {
-            self.tiny.push(sample);
-        } else {
-            self.tiny.clear();
+        match self.resampler.as_mut() {
+            Some(resampler) => resampler.push(sample),
+            None => self.samples.push(on_16_bit_grid(sample)),
         }
-        let index = self.frames;
-        loop {
-            let position = self.samples.len() as f64 / self.ratio;
-            if position > index as f64 {
-                break;
-            }
-            let value = if position.floor() as usize == index || index == 0 {
-                sample
-            } else {
-                let fraction = (position - position.floor()) as f32;
-                self.previous + (sample - self.previous) * fraction
-            };
-            self.samples.push(value);
-        }
-        self.previous = sample;
         self.frames += 1;
         Ok(())
     }
-    /// The final sample can still change when output length is rounded on
-    /// finish. Publish only this immutable prefix during microphone capture.
+    /// The samples that can no longer change. Publish only these during
+    /// microphone capture.
     pub(crate) fn stable_samples(&self) -> &[f32] {
-        if (self.frames as f64 * self.ratio).round() <= 1.0 {
-            return &[];
+        match &self.resampler {
+            Some(resampler) => resampler.stable(),
+            None => &self.samples,
         }
-        &self.samples[..self.samples.len().saturating_sub(1)]
     }
     pub(crate) fn finish(mut self) -> Result<PreparedAudio> {
-        if self.channel_count > 0 {
+        if !self.frame.is_empty() {
             self.frame()?;
         }
-        let target = (self.frames as f64 * self.ratio).round() as usize;
-        if target <= 1 {
-            self.samples = self.tiny;
-        } else {
-            self.samples.resize(target, self.previous);
-        }
+        let samples = match self.resampler.take() {
+            Some(resampler) => resampler.finish(),
+            None => self.samples,
+        };
         Ok(PreparedAudio {
             sample_rate_hz: TARGET_SAMPLE_RATE_HZ,
             channels: TARGET_CHANNELS,
-            samples: self.samples,
+            samples,
         })
     }
 }
@@ -797,6 +1022,139 @@ impl StreamingNormalizer {
 #[cfg(test)]
 mod streaming_tests {
     use super::*;
+
+    fn tone(len: usize, amplitude: f32) -> Vec<f32> {
+        (0..len).map(|i| amplitude * ((i as f32) * 0.05).sin()).collect()
+    }
+
+    fn interleave(channels: &[Vec<f32>]) -> Vec<f32> {
+        (0..channels[0].len())
+            .flat_map(|i| channels.iter().map(move |channel| channel[i]))
+            .collect()
+    }
+
+    #[test]
+    fn a_lone_microphone_on_an_interface_is_taken_at_full_level() {
+        let voice = tone(32_000, 0.3);
+        let quiet = tone(32_000, 0.003);
+        let mixed = mix_to_mono(&interleave(&[quiet.clone(), voice.clone(), quiet]), 16_000, 3);
+        // After the first half second, input 2 alone, not a third of it.
+        assert_eq!(mixed[8_100..], voice[8_100..]);
+    }
+
+    #[test]
+    fn similar_channels_are_still_averaged() {
+        let left = tone(16_000, 0.30);
+        let right = tone(16_000, 0.25);
+        let mixed = mix_to_mono(&interleave(&[left.clone(), right.clone()]), 16_000, 2);
+        assert!((mixed[100] - (left[100] + right[100]) / 2.0).abs() < 1e-6);
+        assert_eq!(dominant_channel(&[0.0, 0.0]), None);
+        assert_eq!(dominant_channel(&[1.0]), None);
+        assert_eq!(dominant_channel(&[1.0, 0.0]), Some(0));
+    }
+
+    #[test]
+    fn a_stream_decides_after_half_a_second_of_sound() {
+        let rate = 16_000;
+        let voice = tone(rate as usize * 2, 0.3);
+        let empty = vec![0.0; rate as usize * 2];
+        let mut normalizer = StreamingNormalizer::new(rate, 2).unwrap();
+        normalizer.push(&interleave(&[empty, voice.clone()])).unwrap();
+        let out = normalizer.finish().unwrap().samples;
+        // Averaged (half level) during the first half second, then input 2 alone.
+        // Normalized output is on the 16-bit grid: within half a step.
+        let step = 1.0 / 32_768.0;
+        assert!((out[1000] - voice[1000] / 2.0).abs() <= step / 2.0);
+        assert!((out[rate as usize] - voice[rate as usize]).abs() <= step / 2.0);
+        assert!(out.iter().all(|sample| (sample * 32_768.0).fract() == 0.0));
+    }
+    fn sine(rate: u32, hz: f64, seconds: f64, amplitude: f32) -> Vec<f32> {
+        (0..(rate as f64 * seconds) as usize)
+            .map(|i| amplitude * (2.0 * std::f64::consts::PI * hz * i as f64 / rate as f64).sin() as f32)
+            .collect()
+    }
+
+    /// Level in dB relative to full scale, away from the edges.
+    fn rms_db(samples: &[f32]) -> f64 {
+        let middle = &samples[samples.len() / 4..samples.len() * 3 / 4];
+        let power = middle.iter().map(|s| (*s as f64).powi(2)).sum::<f64>() / middle.len() as f64;
+        10.0 * power.max(1e-30).log10()
+    }
+
+    /// Prints the resampler's attenuation and speed:
+    /// `cargo test --release --lib resampler_figures -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn resampler_figures() {
+        let reference = rms_db(&sine(16_000, 1_000.0, 1.0, 0.5));
+        for hz in [7_000.0, 7_500.0, 8_000.0, 8_500.0, 9_000.0, 10_000.0, 12_000.0, 16_000.0, 20_000.0] {
+            let out = normalize_audio(&sine(48_000, hz, 1.0, 0.5), 48_000, 1).samples;
+            eprintln!("48 kHz input, {hz:>6} Hz: {:6.1} dB", rms_db(&out) - reference);
+        }
+        let hour = sine(48_000, 440.0, 600.0, 0.3);
+        let started = std::time::Instant::now();
+        let out = normalize_audio(&hour, 48_000, 1).samples;
+        eprintln!("10 min at 48 kHz in {:?} ({} samples)", started.elapsed(), out.len());
+    }
+
+    #[test]
+    fn output_length_is_unchanged_for_common_rates() {
+        for rate in [8_000, 16_000, 22_050, 44_100, 48_000, 96_000] {
+            for frames in [0_usize, 1, 2, 3, 7, 100, 4_410, 48_001] {
+                let samples: Vec<f32> = (0..frames).map(|i| (i as f32 * 0.01).sin()).collect();
+                let expected = if frames == 0 {
+                    0
+                } else {
+                    let target = (frames as f64 * 16_000.0 / rate as f64).round() as usize;
+                    if target <= 1 { frames } else { target }
+                };
+                assert_eq!(normalize_audio(&samples, rate, 1).samples.len(), expected, "rate={rate} frames={frames}");
+            }
+        }
+    }
+
+    /// Plan E2: what lies above 8 kHz in a 48 kHz recording must not fold
+    /// back into the speech band.
+    #[test]
+    fn a_10_khz_tone_at_48_khz_is_removed() {
+        let tone = sine(48_000, 10_000.0, 1.0, 0.5);
+        let reference = rms_db(&sine(16_000, 1_000.0, 1.0, 0.5));
+        let out = normalize_audio(&tone, 48_000, 1).samples;
+        let attenuation = reference - rms_db(&out);
+        assert!(attenuation >= 60.0, "only {attenuation:.1} dB down");
+        // The same tone at 44.1 kHz too.
+        let out = normalize_audio(&sine(44_100, 10_000.0, 1.0, 0.5), 44_100, 1).samples;
+        assert!(reference - rms_db(&out) >= 60.0);
+    }
+
+    #[test]
+    fn speech_band_tones_keep_their_level() {
+        for (rate, hz) in [(48_000, 300.0), (48_000, 1_000.0), (48_000, 3_400.0), (48_000, 6_000.0), (44_100, 2_000.0), (8_000, 1_000.0)] {
+            let input = sine(rate, hz, 1.0, 0.5);
+            let out = normalize_audio(&input, rate, 1).samples;
+            let change = rms_db(&out) - rms_db(&input);
+            assert!(change.abs() < 0.2, "{hz} Hz at {rate}: {change:.2} dB");
+        }
+    }
+
+    #[test]
+    fn the_stable_prefix_only_grows_and_never_changes() {
+        let input = sine(48_000, 440.0, 0.5, 0.4);
+        let mut streaming = StreamingNormalizer::new(48_000, 1).unwrap();
+        let mut seen: Vec<f32> = Vec::new();
+        for part in input.chunks(97) {
+            streaming.push(part).unwrap();
+            let stable = streaming.stable_samples();
+            assert!(stable.len() >= seen.len());
+            assert_eq!(&stable[..seen.len()], &seen[..]);
+            seen = stable.to_vec();
+        }
+        let done = streaming.finish().unwrap().samples;
+        assert_eq!(&done[..seen.len()], &seen[..]);
+        // The window reaches about 1 ms ahead: almost everything is stable before finish.
+        assert!(done.len() - seen.len() <= 20, "{} samples held back", done.len() - seen.len());
+    }
+
     #[test]
     fn packet_normalization_matches_whole_buffer_for_rates_channels_and_boundaries() {
         for rate in [8000, 16000, 22050, 44100, 48000, 96000] {
@@ -861,3 +1219,4 @@ mod streaming_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+

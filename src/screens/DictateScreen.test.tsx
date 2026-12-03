@@ -9,11 +9,29 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DictateScreen } from "./DictateScreen";
 import { resultFixture, settingsFixture } from "../test/fixtures";
 
-const mocks = vi.hoisted(() => ({ level: vi.fn(), copy: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  level: vi.fn(),
+  copy: vi.fn(),
+  overlay: vi.fn(),
+  overlayListener: null as null | ((payload: { phase: string; liveText?: string; tentativeText?: string }) => void),
+}));
 vi.mock("../lib/api", () => ({
+  getControlPermissionName: vi.fn(async () => "Accessibility"),
   getRecordingInputLevel: mocks.level,
   copyTextToClipboard: mocks.copy,
+  listenDictationOverlay: mocks.overlay,
 }));
+
+const listeningFor = (durationMs: number) => ({
+  state: "listening" as const,
+  currentSessionId: "session",
+  activeInputDevice: "Microphone",
+  lastRecordingPath: null,
+  lastErrorMessage: null,
+  durationMs,
+  sampleRateHz: 16000,
+  channels: 1,
+});
 
 const props = () => ({
   settings: settingsFixture,
@@ -48,6 +66,31 @@ describe("Dictation workspace", () => {
   beforeEach(() => {
     mocks.level.mockReset().mockResolvedValue(0.6);
     mocks.copy.mockReset().mockResolvedValue(undefined);
+    mocks.overlayListener = null;
+    mocks.overlay.mockReset().mockImplementation(async (listener) => {
+      mocks.overlayListener = listener;
+      return () => {
+        mocks.overlayListener = null;
+      };
+    });
+  });
+  it("shows Live dictation's words while the record button records", async () => {
+    const live = { ...settingsFixture, quickDictateSelectedModelId: "live-pair" };
+    const view = render(<DictateScreen {...props()} settings={live} recordingStatus={listeningFor(4000)} />);
+    await waitFor(() => expect(mocks.overlayListener).not.toBeNull());
+    act(() => mocks.overlayListener?.({ phase: "listening", liveText: "Hallo zusammen,", tentativeText: " ich" }));
+    expect(screen.getByText("Hallo zusammen, ich")).toBeTruthy();
+
+    // Past five minutes the live text gives way to a note; the recording goes on.
+    view.rerender(<DictateScreen {...props()} settings={live} recordingStatus={listeningFor(300_500)} />);
+    await waitFor(() => expect(mocks.overlayListener).not.toBeNull());
+    act(() => mocks.overlayListener?.({ phase: "listening", liveText: "more words" }));
+    expect(screen.queryByText("more words")).toBeNull();
+    expect(screen.getByText(/Live text stops at five minutes/)).toBeTruthy();
+
+    // Another engine shows no live text.
+    view.rerender(<DictateScreen {...props()} settings={settingsFixture} recordingStatus={listeningFor(4000)} />);
+    expect(screen.queryByText(/Live text stops/)).toBeNull();
   });
   it("locks the output language while a manual recording waits for inference", () => {
     const change = vi.fn();

@@ -251,10 +251,11 @@ where
         .arg(WORKER_ARG)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .context("failed to start isolated diarization worker")?;
     let mut child = crate::managed_process::ManagedChild::new(child);
+    crate::managed_process::drain_stderr(&mut child.0, "diarization-worker");
     if let Some(mut stdin) = child.stdin.take() {
         serde_json::to_writer(&mut stdin, request)?;
         stdin.write_all(b"\n")?;

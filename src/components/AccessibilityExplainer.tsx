@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { usePermissionName } from "../hooks/usePermissionName";
 import { createPortal } from "react-dom";
 
 /**
@@ -13,6 +14,7 @@ export function AccessibilityExplainer({
   onContinue: () => Promise<void>;
   onCancel: () => void;
 }) {
+  const permissionName = usePermissionName();
   const titleId = useId();
   const continueRef = useRef<HTMLButtonElement>(null);
   const [busy, setBusy] = useState(false);
@@ -59,9 +61,9 @@ export function AccessibilityExplainer({
         aria-labelledby={titleId}
         onKeyDown={trapFocus}
       >
-        <h2 id={titleId}>Why Murmela asks for Accessibility</h2>
+        <h2 id={titleId}>Why Murmela asks for {permissionName}</h2>
         <p className="model-info-description">
-          To put your words where your cursor is, Murmela needs the macOS permission called Accessibility.
+          To put your words where your cursor is, Murmela needs the macOS permission called {permissionName}.
         </p>
         <div className="terms-dialog-summary">
           <strong>Murmela uses it only to</strong>
@@ -79,7 +81,7 @@ export function AccessibilityExplainer({
           permission. Choose <strong>Open System Settings</strong> and switch on Murmela.
         </p>
         <p className="muted terms-dialog-notice">
-          You can turn it off any time under Privacy &amp; Security → Accessibility. Without it, Murmela copies the
+          You can turn it off any time under Privacy &amp; Security → {permissionName}. Without it, Murmela copies the
           text and you paste it yourself.
         </p>
         <div className="terms-dialog-actions">

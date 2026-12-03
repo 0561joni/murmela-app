@@ -194,19 +194,20 @@ the models folder by hand are listed as custom models, for example:
 - `ggml-small.bin` -> `balanced`
 - `ggml-medium.bin` or `ggml-large-v3.bin` -> `accurate`
 
-MOSS Transcribe + Diarize is a 1.83 GB CPU model available for shortcut dictation,
-Quick Dictate, and files up to 90 minutes. VibeVoice-ASR is a 9.52 GB file-only model
+MOSS Transcribe + Diarize is a 0.99 GB model (Q8_0) that runs on the graphics
+processor in the transcribe.cpp helper, for shortcut dictation, Quick Dictate, and
+files up to 90 minutes. VibeVoice-ASR is a 9.52 GB file-only model
 and the most accurate in our tests; it is offered on Apple Silicon Macs with macOS 14
 or newer and at least 18 GB of memory (it uses about 14 GB while transcribing). Both use
 their own timestamps, speakers, automatic language detection, and Murmela vocabulary
 context. Their native speaker labels are preserved even when standalone speaker
 post-processing is off.
 
-VibeVoice and MOSS run in bundled, self-contained workers (VibeVoice: `mlx-audio`
-frozen with PyInstaller; MOSS: the native `moss-transcribe` runtime plus a frozen
-adapter). `npm run tauri dev` / `npm run tauri -- build` (and the Deploy script) build
-them automatically; `npm run build:vibevoice` and `npm run build:moss` build them on
-their own. Building needs an arm64 Python 3.10 or newer (Homebrew, python.org, pyenv
+VibeVoice runs in a bundled, self-contained worker (`mlx-audio` frozen with
+PyInstaller); MOSS, Whisper and the GGUF Qwen run in the transcribe.cpp helper
+(`workers/transcribe`). `npm run tauri dev` / `npm run tauri -- build` (and the Deploy
+script) build them automatically; `npm run build:vibevoice` builds the VibeVoice worker
+on its own. Building needs an arm64 Python 3.10 or newer (Homebrew, python.org, pyenv
 or `uv`; set `MURMELA_PYTHON` to pick one), CMake, and network access the first time;
 the packaged app never uses the system `python3`.
 

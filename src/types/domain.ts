@@ -106,9 +106,23 @@ export interface AppSettings {
   saveHistory: boolean;
   soundsEnabled: boolean;
   volumeDuckingEnabled: boolean;
+  /** Remove filler words and long stutters from dictations (on by default). */
+  removeFillers: boolean;
+  /** New paragraphs in dictations over 30 s (on by default). */
+  paragraphBreaks: boolean;
+  /** A space after pasted dictations (off by default). */
+  trailingSpace: boolean;
   fileDiarizationEnabled: boolean;
   livePairChunkMs: LivePairChunkMs;
   livePairKeepLoaded: boolean;
+  /** Languages the user dictates in (base codes); empty follows macOS (R4/D7). */
+  dictationLanguages: string[];
+  /** Cohere rewrites Live dictation's final text when it is installed (R4/D7). */
+  livePairFinalPass: boolean;
+  /** Library entries are deleted after this many days; 0 keeps them. */
+  historyRetentionDays: number;
+  /** Retention also covers file and meeting transcripts. */
+  historyRetentionAll: boolean;
   pasteLastShortcut: string;
   seriousMode: boolean;
   autoUpdateEnabled: boolean;
@@ -160,9 +174,16 @@ export interface SettingsPatch {
   saveHistory?: boolean;
   soundsEnabled?: boolean;
   volumeDuckingEnabled?: boolean;
+  removeFillers?: boolean;
+  paragraphBreaks?: boolean;
+  trailingSpace?: boolean;
   fileDiarizationEnabled?: boolean;
   livePairChunkMs?: LivePairChunkMs;
   livePairKeepLoaded?: boolean;
+  dictationLanguages?: string[];
+  livePairFinalPass?: boolean;
+  historyRetentionDays?: number;
+  historyRetentionAll?: boolean;
   pasteLastShortcut?: string;
   seriousMode?: boolean;
   autoUpdateEnabled?: boolean;
@@ -214,6 +235,9 @@ export interface DownloadableModel {
   licenseUrl?: string | null;
   /** catalog: offered for download · custom: added to the models folder by hand. */
   origin?: ModelOrigin;
+  /** Set on a retired download: the model that replaces it. Retired models are
+   * listed only while installed. */
+  supersededBy?: string | null;
 }
 
 export type ModelOrigin = "catalog" | "custom";

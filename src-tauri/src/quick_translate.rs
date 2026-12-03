@@ -374,7 +374,13 @@ pub fn trigger_from_shortcut(app: &AppHandle) {
         return;
     }
     if !crate::insertion::accessibility_trusted() {
-        flash(app, "Allow Accessibility to translate with a shortcut · open Murmela");
+        flash(
+            app,
+            &format!(
+                "Allow Murmela under {} to translate with a shortcut · open Murmela",
+                crate::permissions::control_permission_name()
+            ),
+        );
         return;
     }
     crate::insertion::wait_for_modifier_release(Duration::from_secs(1));
@@ -490,6 +496,15 @@ pub fn my_language(settings: &AppSettings) -> String {
 
 /// The first of macOS's preferred languages that Murmela translates, else English.
 pub fn system_language() -> String {
+    preferred_language_tags()
+        .iter()
+        .find_map(|tag| supported_language(tag))
+        .unwrap_or("en")
+        .to_string()
+}
+
+/// macOS's preferred languages as BCP 47 tags ("de-DE", "en-US", …), in order.
+pub fn preferred_language_tags() -> Vec<String> {
     use objc2::rc::autoreleasepool;
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2::msg_send;
@@ -511,10 +526,6 @@ pub fn system_language() -> String {
             .collect()
     });
     preferred
-        .iter()
-        .find_map(|tag| supported_language(tag))
-        .unwrap_or("en")
-        .to_string()
 }
 
 /// Maps a BCP 47 tag ("de-AT", "es-419", "pt-PT") to a language Murmela translates.

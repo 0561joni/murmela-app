@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
-import { openFeedback, useFeedback } from "../hooks/useFeedback";
+import { getFeedbackDiagnostics, openFeedback, useFeedback } from "../hooks/useFeedback";
 import { describeError } from "../lib/formatting";
 import { setMelaLook, useMelaEnabled } from "../lib/mela";
 import { Mela } from "./Mela";
@@ -17,6 +17,9 @@ export function FeedbackDialog({ onClose }: { onClose: () => void }) {
   const [email, setEmail] = useState("");
   const [credit, setCredit] = useState(false);
   const [creditName, setCreditName] = useState("");
+  // Diagnostics are off until asked for, and shown in full before sending.
+  const [includeDiagnostics, setIncludeDiagnostics] = useState(false);
+  const [diagnostics, setDiagnostics] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sent, setSent] = useState(false);
@@ -55,6 +58,17 @@ export function FeedbackDialog({ onClose }: { onClose: () => void }) {
     }
   }
 
+  async function toggleDiagnostics(on: boolean) {
+    setIncludeDiagnostics(on);
+    if (!on || diagnostics !== null) return;
+    try {
+      setDiagnostics(await getFeedbackDiagnostics());
+    } catch (reason) {
+      setIncludeDiagnostics(false);
+      setError(describeError(reason, "The diagnostics couldn't be collected."));
+    }
+  }
+
   async function submit() {
     if (!message.trim() || busy) return;
     setBusy(true);
@@ -64,6 +78,7 @@ export function FeedbackDialog({ onClose }: { onClose: () => void }) {
         message,
         email: email.trim() || null,
         creditName: credit ? creditName.trim() || null : null,
+        diagnostics: includeDiagnostics ? diagnostics : null,
       });
       // The thank-you she wears: unlocked by the first message, shown right away when Mela is on.
       if (next.sentCount === 1) setMelaLook("aurora");
@@ -190,14 +205,33 @@ export function FeedbackDialog({ onClose }: { onClose: () => void }) {
                 />
               </label>
             ) : null}
+            <label className="terms-dialog-agree">
+              <input
+                type="checkbox"
+                checked={includeDiagnostics}
+                onChange={(event) => void toggleDiagnostics(event.target.checked)}
+              />
+              <span>
+                Include diagnostics{" "}
+                <span className="muted">
+                  (versions, your Mac, microphones, permissions and recent engine errors; no recordings or text)
+                </span>
+              </span>
+            </label>
+            {includeDiagnostics ? (
+              <pre className="feedback-diagnostics" aria-label="Diagnostics that will be sent" tabIndex={0}>
+                {diagnostics ?? "Collecting…"}
+              </pre>
+            ) : null}
             <p className="muted feedback-reward">
               {status?.insider
                 ? "Thanks for helping again."
                 : "Everyone who sends feedback gets early access to new features and Mela's Aurora look."}
             </p>
             <p className="muted feedback-privacy">
-              Sent to murmela.com with what you type here plus Murmela's version and plan. Nothing else, and it's
-              listed in Network activity.
+              Sent to murmela.com with what you type here plus Murmela's version and plan
+              {includeDiagnostics ? ", and the diagnostics above" : ""}. Nothing else, and it's listed in Network
+              activity.
             </p>
             {error ? <p className="error-text" role="alert">{error}</p> : null}
             <div className="terms-dialog-actions">
@@ -208,7 +242,9 @@ export function FeedbackDialog({ onClose }: { onClose: () => void }) {
                 type="button"
                 className="button button-primary"
                 onClick={() => void submit()}
-                disabled={!message.trim() || busy || (credit && !creditName.trim())}
+                disabled={
+                  !message.trim() || busy || (credit && !creditName.trim()) || (includeDiagnostics && diagnostics === null)
+                }
                 aria-busy={busy || undefined}
               >
                 {busy ? "Sending…" : "Send"}

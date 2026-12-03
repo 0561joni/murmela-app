@@ -114,7 +114,13 @@ pub fn transcribe_with_native_worker(
     let log = EngineLog::new(models_dir);
     let mut fallback = GapFallback::new(models_dir, request);
     let chunk_ms = native_chunks::chunk_length_ms(crate::memory_pressure::installed_bytes());
-    let output = if model.id == model_metadata::VIBEVOICE_MODEL_ID && duration_ms > chunk_ms {
+    // VibeVoice and MOSS keep the whole recording in memory (MOSS on the GPU:
+    // about 85 MB per minute), so long recordings go in pieces.
+    let chunked_engine = matches!(
+        model.id.as_str(),
+        model_metadata::VIBEVOICE_MODEL_ID | model_metadata::MOSS_GGUF_MODEL_ID
+    );
+    let output = if chunked_engine && duration_ms > chunk_ms {
         transcribe_in_chunks(model, request, &prepared, duration_ms, chunk_ms, models_dir, &log, &mut fallback, &report)?
     } else {
         let mut output = run_worker_or_gap(model, request, &prepared, &log, &report)?;
@@ -419,6 +425,9 @@ fn run_worker_on(
     log: &EngineLog,
     report: &dyn Fn(i32),
 ) -> anyhow::Result<NativeWorkerResult> {
+    if model.engine == model_metadata::MOSS_GGUF_ENGINE {
+        return run_moss_on_helper(model, request, audio, log, report);
+    }
     // Always hand the worker the audio Murmela already decoded. The Python
     // runtimes cannot open video containers (MP4/MOV/MKV/…) or every audio
     // codec Murmela accepts, so passing the original file would fail there.
@@ -430,7 +439,70 @@ fn run_worker_on(
     result
 }
 
-/// VibeVoice keeps the whole recording in memory, so a long one is
+/// MOSS on transcribe.cpp (R4/D5), in the GPU helper with a CPU retry after a
+/// GPU crash. The vocabulary goes in as MOSS's hotwords. A piece that loops
+/// is returned as `DECODER_REPETITION`, which leaves it to Whisper as a gap.
+fn run_moss_on_helper(
+    model: &crate::asr::InstalledModel,
+    request: &crate::asr::FileTranscriptionRequest,
+    audio: &audio_preprocess::PreparedAudio,
+    log: &EngineLog,
+    report: &dyn Fn(i32),
+) -> anyhow::Result<NativeWorkerResult> {
+    let path = Path::new(&model.local_path).join(model_metadata::MOSS_GGUF_FILE);
+    let mut decoder = crate::transcribe_helper::GgufDecoder::load_with(&path, "MOSS_INFERENCE_FAILED", false)?;
+    report(1);
+    let output = decoder.transcribe_with(
+        &audio.samples,
+        &crate::transcribe_helper::RunRequest {
+            timestamps: true,
+            diarize: true,
+            vocabulary: &request.context_terms,
+            ..Default::default()
+        },
+    )?;
+    report(100);
+    let segments: Vec<NativeOutputSegment> = output
+        .segments
+        .into_iter()
+        .filter(|segment| !segment.text.trim().is_empty())
+        .map(|segment| NativeOutputSegment {
+            start_ms: segment.start_ms,
+            end_ms: segment.end_ms.max(segment.start_ms),
+            text: segment.text.trim().to_string(),
+            speaker: segment.speaker.map(|id| format!("S{id:02}")),
+            language_code: None,
+        })
+        .collect();
+    if let Some(reason) = crate::transcription_quality::repetition_reason(
+        segments
+            .iter()
+            .map(|segment| (segment.start_ms, segment.end_ms, segment.text.as_str())),
+    ) {
+        anyhow::bail!("DECODER_REPETITION: {reason}");
+    }
+    if output.truncated {
+        log.line(&format!("{} stopped at its token limit", model.model_name));
+    }
+    let text = if segments.is_empty() {
+        output.text.trim().to_string()
+    } else {
+        segments
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    Ok(NativeWorkerResult {
+        text,
+        segments,
+        truncated: output.truncated,
+        warning: None,
+        gaps: Vec::new(),
+    })
+}
+
+/// VibeVoice and MOSS keep the whole recording in memory, so a long one is
 /// transcribed in overlapping chunks, one worker process each (the worker
 /// then returns all of its memory), and stitched with matched speakers.
 fn transcribe_in_chunks(
@@ -749,12 +821,6 @@ struct WorkerLayout {
 
 fn worker_layout(model_id: &str) -> Option<WorkerLayout> {
     match model_id {
-        model_metadata::MOSS_MODEL_ID => Some(WorkerLayout {
-            environment_key: "MURMELA_MOSS_WORKER",
-            directory: "moss",
-            executable_name: "murmela-moss-worker",
-            script_name: "murmela_moss_worker.py",
-        }),
         model_metadata::VIBEVOICE_MODEL_ID => Some(WorkerLayout {
             environment_key: "MURMELA_VIBEVOICE_WORKER",
             directory: "vibevoice",
@@ -769,8 +835,8 @@ fn worker_layout(model_id: &str) -> Option<WorkerLayout> {
 ///
 /// A worker script is never run with the system `python3`: that interpreter
 /// does not have the worker's dependencies installed. Only the frozen worker
-/// bundled with the app (or built by `scripts/build-moss-worker.mjs` or
-/// `scripts/build-vibevoice-worker.mjs`) is used,
+/// bundled with the app (or built by `scripts/build-vibevoice-worker.mjs`) is
+/// used,
 /// plus — in debug builds — the worker script with the build script's private
 /// virtual environment.
 fn resolve_worker(model_id: &str) -> Option<WorkerLaunch> {
@@ -831,7 +897,7 @@ fn executable_candidates(
                 .join(name),
         ]);
     }
-    // Development build output of scripts/build-{moss,vibevoice}-worker.mjs.
+    // Development build output of scripts/build-vibevoice-worker.mjs.
     if cfg!(debug_assertions) {
         candidates.push(
             manifest_dir
@@ -1066,20 +1132,28 @@ pub fn normalize_native_result(
 
 #[cfg(test)]
 mod tests {
-    /// Transcribes a real long recording with the installed VibeVoice model:
+    /// Transcribes a real long recording with an installed file model:
     /// `MURMELA_LONG_FILE=/path/to/audio.m4a cargo test --release --lib long_recording -- --ignored --nocapture`.
     /// Writes the transcript to `MURMELA_LONG_OUT` (default: the temp folder).
     /// `MURMELA_LONG_DICTIONARY=1` passes the app's dictionary as the app does.
+    /// `MURMELA_LONG_MODEL` picks the model (default VibeVoice, e.g.
+    /// `moss-transcribe-diarize-q8-0`); `MURMELA_LONG_MODELS_DIR` the models folder.
     #[test]
     #[ignore]
     fn long_recording_is_transcribed_in_chunks() {
         let file = std::env::var("MURMELA_LONG_FILE").expect("set MURMELA_LONG_FILE");
-        let models_dir = std::path::PathBuf::from(std::env::var("HOME").unwrap())
-            .join("Library/Application Support/com.murmela.app/models");
+        let models_dir = std::env::var_os("MURMELA_LONG_MODELS_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(std::env::var("HOME").unwrap())
+                    .join("Library/Application Support/com.murmela.app/models")
+            });
+        let wanted = std::env::var("MURMELA_LONG_MODEL")
+            .unwrap_or_else(|_| super::model_metadata::VIBEVOICE_MODEL_ID.to_string());
         let model = crate::model_downloads::discover_native_asr_models(&models_dir)
             .into_iter()
-            .find(|model| model.id == super::model_metadata::VIBEVOICE_MODEL_ID)
-            .expect("VibeVoice is not installed");
+            .find(|model| model.id == wanted)
+            .expect("the model is not installed");
         let dictionary = std::env::var_os("MURMELA_LONG_DICTIONARY").and_then(|_| {
             crate::vocabulary::build_asr_prompt_from_db_path(&models_dir.parent().unwrap().join("speech_to_text.sqlite")).unwrap()
         });

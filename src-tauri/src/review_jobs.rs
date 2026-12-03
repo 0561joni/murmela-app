@@ -23,6 +23,9 @@ struct IdleResource {
     expires: Option<Instant>,
     value: Box<dyn Any + Send>,
 }
+/// A permit, plus the idle resource it may reuse.
+type Admission = (ProcessingPermit, Option<Box<dyn Any + Send>>);
+
 #[derive(Clone, Default)]
 pub struct ProcessingQueue {
     inner: Arc<(Mutex<QueueState>, Condvar)>,
@@ -47,6 +50,21 @@ impl ProcessingQueue {
     }
     pub fn enqueue_priority(&self, key: &str) {
         self.enqueue_with_priority(key, true);
+    }
+    /// For work that stepped aside for a dictation: next after the waiting
+    /// dictations, ahead of other queued work.
+    pub fn enqueue_resume(&self, key: &str) {
+        let mut state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.active.as_deref() == Some(key) || state.pending.iter().any(|(id, _)| id == key) {
+            return;
+        }
+        let index = state
+            .pending
+            .iter()
+            .position(|(_, priority)| !priority)
+            .unwrap_or(state.pending.len());
+        state.pending.insert(index, (key.into(), false));
+        self.inner.1.notify_all();
     }
     fn enqueue_with_priority(&self, key: &str, priority: bool) {
         let mut state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -87,6 +105,23 @@ impl ProcessingQueue {
         cancelled: &AtomicBool,
         owner: Option<&'static str>,
     ) -> Result<(ProcessingPermit, Option<Box<dyn Any + Send>>)> {
+        self.acquire_until(key, cancelled, owner, None)?
+            .ok_or_else(|| anyhow!("Processing queue unavailable"))
+    }
+    /// Like `acquire`, but gives up after `wait` with `None`; the key stays
+    /// queued, so the caller can do something and try again.
+    pub fn acquire_within(&self, key: &str, cancelled: &AtomicBool, wait: Duration) -> Result<Option<ProcessingPermit>> {
+        Ok(self
+            .acquire_until(key, cancelled, None, Some(Instant::now() + wait))?
+            .map(|(permit, _)| permit))
+    }
+    fn acquire_until(
+        &self,
+        key: &str,
+        cancelled: &AtomicBool,
+        owner: Option<&'static str>,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Admission>> {
         let mut state = self
             .inner
             .0
@@ -116,17 +151,20 @@ impl ProcessingQueue {
                 };
                 state.pending.pop_front();
                 state.active = Some(key.into());
-                return Ok((
+                return Ok(Some((
                     ProcessingPermit {
                         queue: self.clone(),
                         key: key.into(),
                         cache_epoch: state.cache_epoch,
                     },
                     retained,
-                ));
+                )));
             }
             if !state.pending.iter().any(|(id, _)| id == key) {
                 bail!("JOB_CANCELED: This queued job was removed.");
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Ok(None);
             }
             state = self
                 .inner
@@ -567,6 +605,46 @@ impl ReviewJobController {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn work_that_stepped_aside_resumes_after_dictations_and_before_other_work() {
+        let queue = ProcessingQueue::default();
+        let cancelled = AtomicBool::new(false);
+        queue.enqueue("other-file");
+        queue.enqueue_priority("dictation");
+        queue.enqueue_resume("paused-file");
+        let order = || {
+            queue.inner.0.lock().unwrap().pending.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(order(), ["dictation", "paused-file", "other-file"]);
+
+        let dictation = queue.acquire("dictation", &cancelled).unwrap();
+        // While the dictation runs, the paused job only waits, then gets in.
+        assert!(queue
+            .acquire_within("paused-file", &cancelled, Duration::from_millis(150))
+            .unwrap()
+            .is_none());
+        assert_eq!(order(), ["paused-file", "other-file"]);
+        drop(dictation);
+        let resumed = queue.acquire_within("paused-file", &cancelled, Duration::from_millis(150)).unwrap();
+        assert!(resumed.is_some());
+        assert!(!queue.has_priority_waiter());
+    }
+
+    #[test]
+    fn a_cancelled_wait_leaves_the_queue() {
+        let queue = ProcessingQueue::default();
+        let cancelled = AtomicBool::new(false);
+        let _busy = {
+            queue.enqueue("busy");
+            queue.acquire("busy", &cancelled).unwrap()
+        };
+        queue.enqueue_resume("paused-file");
+        let stop = AtomicBool::new(true);
+        assert!(queue.acquire_within("paused-file", &stop, Duration::from_millis(50)).is_err());
+        assert!(queue.inner.0.lock().unwrap().pending.is_empty());
+    }
+
     use super::*;
     #[test]
     fn cached_workers_are_reused_without_holding_admission_and_reaped_before_other_models() {

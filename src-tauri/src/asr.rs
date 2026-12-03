@@ -3,13 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
-    WhisperVadContext, WhisperVadContextParams, WhisperVadParams,
-};
 
 use crate::audio_chunks::{
     plan_audio_chunks, plan_audio_chunks_with_splits, split_chunk_near_middle, AudioChunk,
@@ -20,9 +16,10 @@ use crate::model_metadata::ModelCapabilities;
 use crate::qwen_asr::QwenAsrEngine;
 use crate::settings::{LanguageMode, ModelProfile};
 use crate::transcript_stitching::stitch_segments;
+use crate::transcribe_helper::{GgufDecoder, RunOutput, RunRequest, VadKnobs, WhisperKnobs};
 use crate::transcription_policy::{
     CONTROLLED_PROMPT_MAX_CHARS, CONTROLLED_PROMPT_RESET_SILENCE_MS, DIRECT_FILE_MAX_MS,
-    MIN_SPLIT_RETRY_MS,
+    MAX_CHUNK_MS, MIN_SPLIT_RETRY_MS,
 };
 use crate::transcription_quality::repetition_reason;
 use crate::transcription_progress::{set_step, Step};
@@ -223,6 +220,7 @@ impl LocalTranscriptionEngine {
     pub fn release_resources(&self) {
         self.whisper.invalidate_context_cache();
         self.qwen.invalidate_context_cache();
+        crate::final_pass::release();
     }
 
     fn resolve_model(
@@ -235,7 +233,9 @@ impl LocalTranscriptionEngine {
             if let Some(model) = models.iter().find(|model| model.id == model_id) {
                 return Ok(model.clone());
             }
-            if model_id == crate::qwen_asr::QWEN_MODEL_ID {
+            if model_id == crate::qwen_asr::QWEN_MODEL_ID
+                || model_id == crate::qwen_asr::QWEN_GGUF_MODEL_ID
+            {
                 return Err(anyhow!(
                     "MODEL_INCOMPLETE: Qwen3-ASR is not fully installed; resume or restart its model download"
                 ));
@@ -263,7 +263,7 @@ impl LocalTranscriptionEngine {
         request: &FileTranscriptionRequest,
     ) -> Result<InstalledModel> {
         if request.selected_model_id.as_deref() == Some(crate::live_pair::MODEL_ID) {
-            return Err(anyhow!("MODEL_CONTEXT_UNSUPPORTED: Live dictation only works with the dictation shortcut. Choose another engine for the record button or files."));
+            return Err(anyhow!("MODEL_CONTEXT_UNSUPPORTED: Live dictation only works while you record, with the shortcut or the record button. Choose another engine for files."));
         }
         let model = self.resolve_model(request.selected_model_id.as_deref(), request.profile)?;
         if model.capabilities.streaming_transcription {
@@ -293,7 +293,7 @@ impl LocalTranscriptionEngine {
                 self.qwen.invalidate_context_cache();
                 self.whisper.preload(&model, request.prefer_gpu)
             }
-            "qwen3_asr_c" => {
+            "qwen3_asr_c" | crate::qwen_asr::QWEN_GGUF_ENGINE => {
                 self.whisper.invalidate_context_cache();
                 self.qwen.preload(&model)
             }
@@ -303,8 +303,8 @@ impl LocalTranscriptionEngine {
 }
 
 /// Engines whose model stays loaded inside the persistent transcription worker.
-pub(crate) fn engine_supports_preload(engine: &str) -> bool {
-    matches!(engine, "whisper.cpp" | "qwen3_asr_c")
+pub fn engine_supports_preload(engine: &str) -> bool {
+    matches!(engine, "whisper.cpp" | "qwen3_asr_c" | crate::qwen_asr::QWEN_GGUF_ENGINE)
 }
 
 impl TranscriptionEngine for LocalTranscriptionEngine {
@@ -340,7 +340,7 @@ impl TranscriptionEngine for LocalTranscriptionEngine {
                 self.qwen.invalidate_context_cache();
                 self.whisper.transcribe_file(request, progress)
             }
-            "qwen3_asr_c" => {
+            "qwen3_asr_c" | crate::qwen_asr::QWEN_GGUF_ENGINE => {
                 self.whisper.invalidate_context_cache();
                 let prepared =
                     audio_preprocess::decode_audio_file(Path::new(&request.file_path))
@@ -355,7 +355,7 @@ impl TranscriptionEngine for LocalTranscriptionEngine {
                     vad_model_path.as_deref(),
                 )
             }
-            "moss-transcribe-cpp" | "vibevoice-mlx" => {
+            "moss-transcribe-cpp" | "vibevoice-mlx" | crate::model_metadata::MOSS_GGUF_ENGINE => {
                 self.whisper.invalidate_context_cache();
                 self.qwen.invalidate_context_cache();
                 crate::native_asr::transcribe_with_native_worker(
@@ -592,6 +592,9 @@ pub fn discover_installed_models(models_dir: &Path) -> Result<Vec<InstalledModel
     if let Some(qwen) = crate::qwen_asr::discover_model(models_dir)? {
         models.push(qwen);
     }
+    if let Some(qwen) = crate::qwen_asr::discover_gguf_model(models_dir)? {
+        models.push(qwen);
+    }
     models.extend(crate::model_downloads::discover_native_asr_models(
         models_dir,
     ));
@@ -599,17 +602,39 @@ pub fn discover_installed_models(models_dir: &Path) -> Result<Vec<InstalledModel
     Ok(models)
 }
 
+/// A Whisper model behind the transcribe.cpp helper (`murmela-transcribe-worker`,
+/// R4/D4): one helper process per loaded model, Metal with a CPU retry after a
+/// GPU crash or hang. transcribe.cpp reads whisper.cpp's `.bin` files as they
+/// are, so installed models keep working. It decodes greedily with Whisper's
+/// temperature fallback; the bench showed no loss against whisper.cpp's beam
+/// search on long files (plan D4).
+pub(crate) struct WhisperContext {
+    decoder: Mutex<GgufDecoder>,
+}
+
+impl WhisperContext {
+    fn load(model: &InstalledModel, use_gpu: bool) -> Result<Self> {
+        let decoder = GgufDecoder::load_with(
+            Path::new(&model.local_path),
+            "WHISPER_INFERENCE_FAILED",
+            !use_gpu,
+        )
+        .with_context(|| format!("failed to load model {}", model.model_name))?;
+        Ok(Self {
+            decoder: Mutex::new(decoder),
+        })
+    }
+
+    fn decode(&self, samples: &[f32], request: &RunRequest<'_>) -> Result<RunOutput> {
+        self.decoder
+            .lock()
+            .map_err(|_| anyhow!("whisper decoder lock poisoned"))?
+            .transcribe_with(samples, request)
+    }
+}
+
 fn create_whisper_context(model: &InstalledModel, use_gpu: bool) -> Result<WhisperContext> {
-    let context_params = WhisperContextParameters {
-        use_gpu,
-        // About 20 % faster on Metal with the same accuracy (audit D1,
-        // 2026-11-10, M3 Pro). Turns off DTW token timestamps, which are not
-        // used. Left off on the CPU path, which was not measured.
-        flash_attn: use_gpu,
-        ..WhisperContextParameters::default()
-    };
-    WhisperContext::new_with_params(&model.local_path, context_params)
-        .with_context(|| format!("failed to load model {}", model.model_name))
+    WhisperContext::load(model, use_gpu)
 }
 
 /// Whisper for the short stretches another engine could not transcribe (where
@@ -734,12 +759,13 @@ fn run_resilient_whisper(
     vad_model_path: Option<&Path>,
 ) -> Result<TranscriptResult> {
     crate::shutdown::ensure_running()?;
-    let mut decoder_state = context
-        .create_state()
-        .context("failed to create whisper state for resilient transcription")?;
     set_step(Step::FindingPauses);
-    let preferred_splits = vad_model_path
-        .and_then(|path| detect_vad_splits(path, prepared).ok())
+    // Whisper writes text into silence ("you", "Amen."), so stretches where
+    // VAD hears no speech are not decoded at all (plan D4).
+    let speech = vad_model_path.and_then(|path| detect_vad_speech(path, prepared).ok());
+    let preferred_splits = speech
+        .as_deref()
+        .map(|speech| speech_boundaries(speech, prepared.samples.len()))
         .unwrap_or_default();
     let chunks = if preferred_splits.is_empty() {
         plan_audio_chunks(&prepared.samples, prepared.sample_rate_hz)
@@ -765,6 +791,12 @@ fn run_resilient_whisper(
     let dictionary_prompt = whisper_dictionary_prompt(&request.context_terms);
 
     for chunk in chunks {
+        if speech
+            .as_deref()
+            .is_some_and(|speech| !chunk_has_speech(speech, chunk))
+        {
+            continue;
+        }
         let start_percent = chunk.start_sample as f32 / total_samples * 100.0;
         let end_percent = chunk.end_sample as f32 / total_samples * 100.0;
         let reporter = progress
@@ -779,7 +811,6 @@ fn run_resilient_whisper(
 
         match decode_audio_chunk(
             context,
-            &mut decoder_state,
             model,
             prepared,
             request,
@@ -799,7 +830,6 @@ fn run_resilient_whisper(
             Err(primary_error) if is_recoverable_decode_error(&primary_error) => {
                 match decode_audio_chunk(
                     context,
-                    &mut decoder_state,
                     model,
                     prepared,
                     request,
@@ -826,7 +856,6 @@ fn run_resilient_whisper(
                     Err(retry_error) if is_recoverable_decode_error(&retry_error) => {
                         let split_recovered = recover_split_chunk(
                             context,
-                            &mut decoder_state,
                             model,
                             prepared,
                             request,
@@ -873,8 +902,7 @@ fn run_resilient_whisper(
 }
 
 fn decode_audio_chunk(
-    _context: &WhisperContext,
-    decoder_state: &mut WhisperState,
+    context: &WhisperContext,
     model: &InstalledModel,
     prepared: &audio_preprocess::PreparedAudio,
     request: &FileTranscriptionRequest,
@@ -889,11 +917,10 @@ fn decode_audio_chunk(
         samples: prepared.samples[chunk.start_sample..chunk.end_sample].to_vec(),
     };
 
-    // Auto language: whisper.cpp detects the language of this (<30 s) chunk
-    // and transcribes it in the same call, so no separate detection pass or
-    // extra decoder state is needed.
-    run_whisper_with_state(
-        decoder_state,
+    // Auto language: Whisper detects the language of this (<30 s) chunk and
+    // transcribes it in the same call.
+    run_whisper_decode(
+        context,
         model,
         &chunk_audio,
         request,
@@ -907,38 +934,54 @@ pub(crate) fn detect_vad_splits(
     vad_model_path: &Path,
     prepared: &audio_preprocess::PreparedAudio,
 ) -> Result<Vec<usize>> {
-    let path = vad_model_path
-        .to_str()
-        .ok_or_else(|| anyhow!("VAD model path is not valid UTF-8"))?;
-    let mut context = WhisperVadContext::new(path, WhisperVadContextParams::default())
-        .context("failed to load VAD model")?;
-    let mut params = WhisperVadParams::default();
-    params.set_min_speech_duration(150);
-    params.set_min_silence_duration(300);
-    params.set_max_speech_duration(28.0);
-    params.set_speech_pad(120);
-    let segments = context
-        .segments_from_samples(params, &prepared.samples)
-        .context("failed to analyze speech boundaries")?;
+    let speech = detect_vad_speech(vad_model_path, prepared)?;
+    Ok(speech_boundaries(&speech, prepared.samples.len()))
+}
+
+/// Speech in `prepared` as `[start, end)` sample ranges: Silero v6.2 in the
+/// transcribe.cpp helper, which reads whisper.cpp's `ggml-silero-v6.2.0.bin`.
+pub(crate) fn detect_vad_speech(
+    vad_model_path: &Path,
+    prepared: &audio_preprocess::PreparedAudio,
+) -> Result<Vec<(usize, usize)>> {
+    crate::transcribe_helper::vad_segments(
+        vad_model_path,
+        &prepared.samples,
+        &VadKnobs {
+            min_speech_ms: Some(150),
+            min_silence_ms: Some(300),
+            max_speech_ms: Some(28_000),
+            speech_pad_ms: Some(120),
+            ..VadKnobs::default()
+        },
+    )
+    .context("failed to analyze speech boundaries")
+}
+
+fn speech_boundaries(speech: &[(usize, usize)], total_samples: usize) -> Vec<usize> {
     let mut boundaries = Vec::new();
-    for segment in segments {
-        for timestamp_cs in [segment.start, segment.end] {
-            let sample =
-                (timestamp_cs.max(0.0) as f64 / 100.0 * prepared.sample_rate_hz as f64) as usize;
-            if sample > 0 && sample < prepared.samples.len() {
+    for &(start, end) in speech {
+        for sample in [start, end] {
+            if sample > 0 && sample < total_samples {
                 boundaries.push(sample);
             }
         }
     }
     boundaries.sort_unstable();
     boundaries.dedup();
-    Ok(boundaries)
+    boundaries
+}
+
+/// Whether any speech range overlaps the chunk.
+fn chunk_has_speech(speech: &[(usize, usize)], chunk: AudioChunk) -> bool {
+    speech
+        .iter()
+        .any(|&(start, end)| start < chunk.end_sample && end > chunk.start_sample)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn recover_split_chunk(
     context: &WhisperContext,
-    decoder_state: &mut WhisperState,
     model: &InstalledModel,
     prepared: &audio_preprocess::PreparedAudio,
     request: &FileTranscriptionRequest,
@@ -962,7 +1005,6 @@ fn recover_split_chunk(
     for piece in [left, right] {
         match decode_audio_chunk(
             context,
-            decoder_state,
             model,
             prepared,
             request,
@@ -1069,11 +1111,12 @@ fn controlled_prompt(segments: &[TranscriptSegment], chunk_start_ms: i64) -> Opt
     (!prompt.is_empty()).then_some(prompt)
 }
 
-/// whisper.cpp keeps at most `n_max_text_ctx` (64) prompt tokens, taken from
-/// the end. Keep the dictionary short and put the highest-priority terms last
-/// so they survive truncation.
-const WHISPER_DICTIONARY_PROMPT_MAX_CHARS: usize = 150;
-const WHISPER_COMBINED_PROMPT_MAX_CHARS: usize = 200;
+/// transcribe.cpp keeps at most 223 prompt tokens, taken from the end, so
+/// the highest-priority terms go last to survive truncation. The prompt only
+/// conditions the first 30 s window, and no text is carried from one window
+/// into the next. About 400 characters is 100–130 tokens.
+const WHISPER_DICTIONARY_PROMPT_MAX_CHARS: usize = 400;
+const WHISPER_COMBINED_PROMPT_MAX_CHARS: usize = 500;
 
 pub(crate) fn whisper_dictionary_prompt(terms: &[String]) -> Option<String> {
     let mut included: Vec<&str> = Vec::new();
@@ -1119,13 +1162,21 @@ fn combine_whisper_prompts(dictionary: Option<&str>, continuity: Option<String>)
 }
 
 fn is_recoverable_decode_error(error: &anyhow::Error) -> bool {
-    error.to_string().contains("DECODER_REPETITION")
+    let message = error.to_string();
+    message.contains("DECODER_REPETITION") || is_prompt_leakage(error)
+}
+
+/// The decode returned the dictionary prompt instead of speech; decode again
+/// without the prompt.
+fn is_prompt_leakage(error: &anyhow::Error) -> bool {
+    error.to_string().contains("PROMPT_LEAKAGE")
 }
 
 fn clean_decode_error(error: &anyhow::Error) -> String {
     let message = error.to_string();
     message
         .strip_prefix("DECODER_REPETITION: ")
+        .or_else(|| message.strip_prefix("PROMPT_LEAKAGE: "))
         .unwrap_or(&message)
         .to_string()
 }
@@ -1224,14 +1275,32 @@ fn run_whisper(
     crate::shutdown::ensure_running()?;
     let duration_ms =
         (prepared.samples.len() as u128 * 1000 / prepared.sample_rate_hz.max(1) as u128) as i64;
+    if duration_ms > MAX_CHUNK_MS && !request.timestamps {
+        // A dictation longer than one window is decoded like a file: with
+        // segment timestamps, Whisper's long-form decoding follows them
+        // across the 30 s edge. Without them a whole sentence at the edge
+        // was lost (plan D4, de-s13); past 60 s it is cut at pauses.
+        let mut long = request.clone();
+        long.timestamps = true;
+        return run_whisper(context, model, prepared, &long, progress, vad_model_path);
+    }
     if duration_ms > DIRECT_FILE_MAX_MS && request.timestamps {
         return run_resilient_whisper(context, model, prepared, request, progress, vad_model_path);
+    }
+    // Whisper writes text into silence and noise ("you", "Amen."); the old
+    // engine dropped segments it judged 80 % silent. transcribe.cpp has no
+    // per-segment score, so ask VAD first (plan D4: no speech in any noise
+    // test, speech in all 202 corpus clips). A VAD failure decodes anyway.
+    if let Some(Ok(speech)) = vad_model_path.map(|path| detect_vad_speech(path, prepared)) {
+        if speech.is_empty() {
+            bail!("TRANSCRIPTION_EMPTY: no speech found");
+        }
     }
     set_step(Step::Transcribing);
 
     let reporter = progress.clone().map(ProgressReporter::full);
-    let dictionary_prompt = whisper_dictionary_prompt(&request.context_terms);
-    let first_attempt = run_whisper_once(
+    let mut dictionary_prompt = whisper_dictionary_prompt(&request.context_terms);
+    let first_attempt = match run_whisper_once(
         context,
         model,
         prepared,
@@ -1239,7 +1308,22 @@ fn run_whisper(
         None,
         reporter.as_ref(),
         DecodeOptions::direct(dictionary_prompt.clone()),
-    )?;
+    ) {
+        Err(error) if is_prompt_leakage(&error) => {
+            eprintln!("[asr] {error:#}; decoding again without the dictionary prompt");
+            dictionary_prompt = None;
+            run_whisper_once(
+                context,
+                model,
+                prepared,
+                request,
+                None,
+                reporter.as_ref(),
+                DecodeOptions::direct(None),
+            )?
+        }
+        other => other?,
+    };
     if !first_attempt.segments.is_empty() {
         if request.timestamps
             && repetition_reason(
@@ -1332,11 +1416,8 @@ fn run_whisper_once(
     options: DecodeOptions,
 ) -> Result<TranscriptResult> {
     crate::shutdown::ensure_running()?;
-    let mut state = context
-        .create_state()
-        .context("failed to create whisper state")?;
-    run_whisper_with_state(
-        &mut state,
+    run_whisper_decode(
+        context,
         model,
         prepared,
         request,
@@ -1346,26 +1427,8 @@ fn run_whisper_once(
     )
 }
 
-// whisper-rs 0.16.0's set_abort_callback_safe stores a Box<dyn FnMut() -> bool>
-// but casts that allocation back to F in its trampoline. For F = fn() -> bool,
-// it reads the trait object's heap data pointer as a code pointer and crashes
-// on the first encoder callback. Use the C ABI directly, without user data.
-extern "C" fn whisper_shutdown_abort(_user_data: *mut std::ffi::c_void) -> bool {
-    crate::shutdown::is_shutting_down()
-}
-
-fn install_shutdown_abort_callback(params: &mut FullParams<'_, '_>) {
-    // SAFETY: this is a process-lifetime C function with the exact ggml abort
-    // signature. It reads only the thread-safe shutdown flag, never dereferences
-    // user data or touches Whisper state, and has no captured allocation to free.
-    unsafe {
-        params.set_abort_callback(Some(whisper_shutdown_abort));
-        params.set_abort_callback_user_data(std::ptr::null_mut());
-    }
-}
-
-fn run_whisper_with_state(
-    state: &mut WhisperState,
+fn run_whisper_decode(
+    context: &WhisperContext,
     model: &InstalledModel,
     prepared: &audio_preprocess::PreparedAudio,
     request: &FileTranscriptionRequest,
@@ -1374,80 +1437,56 @@ fn run_whisper_with_state(
     options: DecodeOptions,
 ) -> Result<TranscriptResult> {
     crate::shutdown::ensure_running()?;
-    let is_dictation = matches!(
-        request.use_context,
-        Some(
-            crate::model_metadata::ModelUseContext::ShortcutDictation
-                | crate::model_metadata::ModelUseContext::QuickDictate
+    let language = match request.language_mode {
+        // None: Whisper detects the language and transcribes in one pass.
+        LanguageMode::Auto => forced_language.clone(),
+        LanguageMode::Fixed => request.fixed_language.clone(),
+    };
+    // transcribe.cpp rejects `<|…|>` in a prompt; a dictionary entry must not
+    // be able to fail the decode.
+    let prompt = options
+        .initial_prompt
+        .as_deref()
+        .map(|prompt| prompt.replace("<|", "<").replace("|>", ">"));
+    let knobs = WhisperKnobs {
+        // Retry with increasing temperature when a window loops or is
+        // unsure (compression ratio 2.4, log-probability −1, no-speech 0.6:
+        // transcribe.cpp's defaults, the ones whisper.cpp used here too).
+        temperature: Some(options.temperature),
+        temperature_inc: Some(0.2),
+        ..WhisperKnobs::default()
+    };
+    let run = |prompt: Option<&str>| {
+        context.decode(
+            &prepared.samples,
+            &RunRequest {
+                language: language.as_deref(),
+                prompt,
+                timestamps: request.timestamps,
+                whisper: Some(knobs.clone()),
+                ..RunRequest::default()
+            },
         )
-    );
-    // Dictation favours latency: greedy decoding (with whisper's temperature
-    // fallback) instead of a five-way beam search. Files keep beam search.
-    let mut params = FullParams::new(if is_dictation {
-        SamplingStrategy::Greedy { best_of: 1 }
-    } else {
-        SamplingStrategy::BeamSearch {
-            beam_size: 5,
-            patience: -1.0,
-        }
-    });
-    // Performance cores only made no difference on Metal (audit D1).
-    let threads = std::thread::available_parallelism()
-        .map(|value| value.get().min(8) as i32)
-        .unwrap_or(4);
-    install_shutdown_abort_callback(&mut params);
-    params.set_n_threads(threads);
-    params.set_translate(false);
-    params.set_no_context(true);
-    params.set_print_special(false);
-    params.set_print_progress(false);
-    params.set_print_realtime(false);
-    params.set_print_timestamps(false);
-    params.set_no_timestamps(!request.timestamps);
-
-    // Anti-hallucination / repetition-loop settings
-    params.set_temperature(options.temperature);
-    params.set_temperature_inc(0.2); // retry with increasing temperature on fallback
-    params.set_entropy_thold(2.4); // trigger fallback when token entropy is low (repetitive)
-    if options.repetition_watchdog {
-        params.set_logprob_thold(-1.0);
-        params.set_no_speech_thold(0.6);
-    }
-    params.set_suppress_blank(true);
-    params.set_suppress_nst(true); // suppress non-speech tokens like "[Music]", "Subtitles by..."
-    params.set_n_max_text_ctx(64); // limit past context to prevent loop propagation
-
-    if let Some(progress_reporter) = progress.cloned() {
-        params.set_progress_callback_safe(move |pct: i32| {
-            progress_reporter.report(pct);
-        });
-    }
-
-    if let Some(prompt) = options.initial_prompt.as_deref() {
-        params.set_initial_prompt(prompt);
-    }
-
-    match request.language_mode {
-        LanguageMode::Auto => {
-            if let Some(language) = forced_language.as_deref() {
-                params.set_language(Some(language));
-                params.set_detect_language(false);
-            } else {
-                // `detect_language(true)` would make whisper.cpp stop after
-                // detection. "auto" detects and then transcribes in one pass.
-                params.set_language(Some("auto"));
-                params.set_detect_language(false);
-            }
-        }
-        LanguageMode::Fixed => {
-            params.set_language(request.fixed_language.as_deref());
-            params.set_detect_language(false);
+    };
+    let mut output = run(prompt.as_deref())?;
+    let audio_ms = prepared.samples.len() as u64 * 1000 / prepared.sample_rate_hz.max(1) as u64;
+    if prompt.is_some() && prompt_skipped_speech(&output.text, audio_ms) {
+        // Started mid-sentence, a prompted Whisper can jump straight to the
+        // last words of the audio (plan D4: 10 s of de-l01 became "Vielen
+        // Dank."). Decode once more without the prompt and keep the fuller
+        // text.
+        let plain = run(None)?;
+        if word_count(&plain.text) > word_count(&output.text) {
+            eprintln!(
+                "[asr] prompted Whisper skipped speech ({} words in {audio_ms} ms); kept the decode without the prompt",
+                word_count(&output.text)
+            );
+            output = plain;
         }
     }
-
-    state
-        .full(params, &prepared.samples)
-        .context("failed to run whisper transcription")?;
+    if let Some(progress) = progress {
+        progress.report(100);
+    }
 
     let detected_language = forced_language
         .or_else(|| {
@@ -1456,38 +1495,40 @@ fn run_whisper_with_state(
                 .clone()
                 .filter(|_| matches!(request.language_mode, LanguageMode::Fixed))
         })
-        .or_else(|| {
-            whisper_rs::get_lang_str(state.full_lang_id_from_state()).map(ToString::to_string)
-        })
+        .or(output.language)
         .map(|language| crate::output_format::normalize_language_code(Some(&language)))
         .unwrap_or_else(|| "und".to_string());
 
     let job_id = Uuid::new_v4().to_string();
+    let duration_ms =
+        (prepared.samples.len() as u128 * 1000 / prepared.sample_rate_hz.max(1) as u128) as i64;
+    // Without timestamps the helper returns the text alone: one segment for
+    // the whole audio.
+    let pieces = if output.segments.is_empty() {
+        vec![(0, duration_ms, output.text)]
+    } else {
+        output
+            .segments
+            .into_iter()
+            .map(|segment| (segment.start_ms, segment.end_ms, segment.text))
+            .collect()
+    };
     let mut segments = Vec::new();
-
-    for (index, segment) in state.as_iter().enumerate() {
-        let text = segment.to_string().trim().to_string();
+    for (index, (start_ms, end_ms, text)) in pieces.into_iter().enumerate() {
+        let text = text.trim().to_string();
         if text.is_empty() {
             continue;
         }
-        let start_ms = timestamp_units_to_ms(segment.start_timestamp());
-        let end_ms = timestamp_units_to_ms(segment.end_timestamp());
-        let speech_confidence = (1.0 - segment.no_speech_probability()).clamp(0.0, 1.0);
-
-        // Skip segments where Whisper is 80%+ confident there is no speech —
-        // these are the most likely source of hallucinated / repeated text.
-        if speech_confidence < 0.2 {
-            continue;
-        }
-
         segments.push(TranscriptSegment {
             id: format!("{job_id}:{index}"),
             start_ms,
-            end_ms,
+            end_ms: end_ms.max(start_ms),
             text,
             language_code: detected_language.clone(),
             segment_order: index as i32,
-            confidence: Some(speech_confidence),
+            // transcribe.cpp drops a whole window it judges silent (no-speech
+            // gate) instead of scoring each segment.
+            confidence: None,
             speaker_id: None,
             speaker_ids: None,
             speaker_attribution: crate::speaker_reconciliation::SpeakerAttribution::None,
@@ -1502,6 +1543,17 @@ fn run_whisper_with_state(
                 .map(|segment| (segment.start_ms, segment.end_ms, segment.text.as_str())),
         ) {
             return Err(anyhow!("DECODER_REPETITION: {reason}"));
+        }
+    }
+
+    if options.initial_prompt.is_some() {
+        let text = segments
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if let Some(reason) = crate::qwen_asr::prompt_leakage_reason(&text, &request.context_terms) {
+            return Err(anyhow!("PROMPT_LEAKAGE: {reason}"));
         }
     }
 
@@ -1554,6 +1606,20 @@ fn run_whisper_with_state(
     })
 }
 
+/// Words with at least one letter or digit.
+fn word_count(text: &str) -> usize {
+    text.split_whitespace()
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .count()
+}
+
+/// Far fewer words than speech of this length holds: under 0.6 words per
+/// second over at least 4 s (speech runs at 2–3). Chunks are cut at pauses,
+/// so a chunk is mostly speech; the cost of a false alarm is one more decode.
+fn prompt_skipped_speech(text: &str, audio_ms: u64) -> bool {
+    audio_ms >= 4_000 && (word_count(text) as u64) * 1_000 * 10 < audio_ms * 6
+}
+
 fn model_id_from_name(name: &str) -> String {
     name.to_ascii_lowercase().replace('.', "-")
 }
@@ -1588,13 +1654,43 @@ fn to_profile_name(profile: ModelProfile) -> &'static str {
     }
 }
 
-fn timestamp_units_to_ms(value: i64) -> i64 {
-    value * 10
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunks_without_speech_are_recognised() {
+        let speech = [(16_000, 32_000), (80_000, 96_000)];
+        let chunk = |start, end| AudioChunk {
+            start_sample: start,
+            end_sample: end,
+        };
+        assert!(chunk_has_speech(&speech, chunk(0, 20_000)));
+        assert!(!chunk_has_speech(&speech, chunk(32_000, 80_000)));
+        assert!(chunk_has_speech(&speech, chunk(90_000, 200_000)));
+        assert_eq!(speech_boundaries(&speech, 96_000), vec![16_000, 32_000, 80_000]);
+    }
+
+    #[test]
+    fn a_prompted_decode_with_too_few_words_counts_as_skipped() {
+        assert!(prompt_skipped_speech("Vielen Dank.", 11_600));
+        assert!(!prompt_skipped_speech(
+            "des Serienstarts sprechen, damit wir keine Überraschungen erleben. Wenn es Fragen gibt, meldet euch gerne direkt bei mir. Vielen Dank.",
+            11_600
+        ));
+        assert!(!prompt_skipped_speech("Danke.", 2_000), "short clips are never judged");
+        assert_eq!(word_count("Hallo — 12 Uhr, ok?"), 4);
+    }
+
+    #[test]
+    fn prompt_leakage_is_retried_like_a_repetition_loop() {
+        let leak = anyhow!("PROMPT_LEAKAGE: dictionary prompt leakage dominated the decoded text");
+        assert!(is_recoverable_decode_error(&leak));
+        assert!(is_prompt_leakage(&leak));
+        assert_eq!(clean_decode_error(&leak), "dictionary prompt leakage dominated the decoded text");
+        assert!(!is_prompt_leakage(&anyhow!("DECODER_REPETITION: loop")));
+    }
 
     #[test]
     fn whisper_dictionary_prompt_is_short_and_keeps_priority_terms_last() {
@@ -1618,45 +1714,14 @@ mod tests {
         assert_eq!(combine_whisper_prompts(None, None), None);
     }
 
-    /// Runs in a dedicated process so C++ static destructors are exercised.
-    /// Set MURMELA_WHISPER_SMOKE_MODEL to an installed Whisper .bin model.
+    /// Decodes through the real helper: MURMELA_WHISPER_SMOKE_MODEL (an
+    /// installed Whisper .bin) and MURMELA_WHISPER_SMOKE_AUDIO (speech, over
+    /// 30 s to exercise the chunked dictation path).
     #[test]
-    #[ignore = "requires MURMELA_WHISPER_SMOKE_MODEL and a macOS Metal device"]
-    fn metal_cache_release_exits_cleanly() {
-        let path = std::env::var("MURMELA_WHISPER_SMOKE_MODEL").expect("model path");
-        let dir = Path::new(&path).parent().unwrap();
-        let models = discover_whisper_models(dir).unwrap();
-        let model = models
-            .iter()
-            .find(|m| m.local_path == path)
-            .unwrap()
-            .clone();
-        let engine = LocalTranscriptionEngine::new(dir.into(), models);
-        let context = engine
-            .whisper
-            .obtain_context(&model, true)
-            .expect("Metal model load");
-        assert_eq!(Arc::strong_count(&context), 2);
-        drop(context);
-        engine.release_resources();
-        assert!(engine.whisper.context_cache.lock().unwrap().is_none());
-        // Tauri keeps managed state alive until process termination. Mimic
-        // that lifetime; the cache must already be empty before libc exit.
-        std::mem::forget(engine);
-    }
-
-    /// Exercise actual decoder callbacks, not just loading/freeing Metal models.
-    /// Run this ignored test alone: its final step permanently begins shutdown.
-    #[test]
-    #[ignore = "requires MURMELA_WHISPER_SMOKE_MODEL, MURMELA_WHISPER_SMOKE_AUDIO and macOS Metal"]
-    fn native_abort_callback_decodes_and_cancels_cleanly() {
+    #[ignore = "requires MURMELA_WHISPER_SMOKE_MODEL, MURMELA_WHISPER_SMOKE_AUDIO and the built helper"]
+    fn whisper_decodes_through_the_helper_and_releases_it() {
         let model_path = std::env::var("MURMELA_WHISPER_SMOKE_MODEL").expect("model path");
         let audio_path = std::env::var("MURMELA_WHISPER_SMOKE_AUDIO").expect("audio path");
-        let prepared = audio_preprocess::decode_audio_file(Path::new(&audio_path)).unwrap();
-        assert!(
-            prepared.samples.len() > 16_000,
-            "provide at least one second of nonempty test speech"
-        );
         let dir = Path::new(&model_path).parent().unwrap();
         let models = discover_whisper_models(dir).unwrap();
         let model = models
@@ -1665,9 +1730,11 @@ mod tests {
             .unwrap()
             .clone();
         let engine = LocalTranscriptionEngine::new(dir.into(), models);
-        // Cold GPU context, reused GPU context, and CPU path all use the same
-        // production registration code as the first shortcut transcription.
-        for prefer_gpu in [true, true, false] {
+        // Optional dictionary terms, comma-separated.
+        let terms: Vec<String> = std::env::var("MURMELA_WHISPER_SMOKE_TERMS")
+            .map(|value| value.split(',').map(|term| term.trim().to_string()).collect())
+            .unwrap_or_else(|_| vec!["Murmela".into()]);
+        for (prefer_gpu, timestamps) in [(true, false), (true, true), (false, false)] {
             let result = engine
                 .transcribe_file(
                     FileTranscriptionRequest {
@@ -1676,45 +1743,32 @@ mod tests {
                         ),
                         profile: model.profile,
                         selected_model_id: Some(model.id.clone()),
-                        language_mode: LanguageMode::Fixed,
-                        fixed_language: Some("en".into()),
-                        timestamps: false,
+                        language_mode: LanguageMode::Auto,
+                        fixed_language: None,
+                        timestamps,
                         prefer_gpu,
                         file_path: audio_path.clone(),
                         context_prompt: None,
-                        context_terms: Vec::new(),
+                        context_terms: terms.clone(),
                     },
                     None,
                 )
-                .expect("native speech decoding must complete without a bad callback jump");
-            assert!(
-                !result.plain_text.trim().is_empty(),
-                "speech must produce a transcript"
+                .expect("decoding through the helper");
+            eprintln!(
+                "[whisper-smoke] gpu={prefer_gpu} timestamps={timestamps} {} segments: {}",
+                result.segments.len(),
+                result.plain_text
             );
-            eprintln!("[callback-smoke] decoded speech successfully (prefer_gpu={prefer_gpu})");
+            for segment in &result.segments {
+                eprintln!(
+                    "[whisper-smoke]   {:>7}–{:>7} {}",
+                    segment.start_ms, segment.end_ms, segment.text
+                );
+            }
+            assert!(!result.plain_text.trim().is_empty());
         }
-
-        let context = engine.whisper.obtain_context(&model, true).unwrap();
-        let mut state = context.create_state().unwrap();
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        params.set_n_threads(4);
-        params.set_language(Some("en"));
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        install_shutdown_abort_callback(&mut params);
-        crate::shutdown::begin_shutdown_for_decoder_test();
-        // Model a quit accepted just after the application's pre-decode check.
-        // Call the backend so the C callback itself must observe cancellation.
-        assert!(
-            state.full(params, &prepared.samples).is_err(),
-            "native decoding must abort during shutdown"
-        );
-        eprintln!("[callback-smoke] native cancellation returned an error without crashing");
-        drop(state);
-        drop(context);
         engine.release_resources();
         assert!(engine.whisper.context_cache.lock().unwrap().is_none());
-        std::mem::forget(engine);
     }
 
     fn model() -> InstalledModel {

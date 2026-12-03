@@ -47,6 +47,14 @@ const MODEL_CREDITS: ModelCredit[] = [
     url: "https://huggingface.co/Qwen/Qwen3-ASR-1.7B",
   },
   {
+    name: "Cohere Transcribe",
+    use: "Live dictation · more accurate final text",
+    maker: "Cohere Labs",
+    licence: "Apache-2.0",
+    url: "https://huggingface.co/CohereLabs/cohere-transcribe-03-2026",
+    note: "GGUF conversion by handy-computer.",
+  },
+  {
     name: "MOSS Transcribe-Diarize 0.9B",
     use: "Files with speakers",
     maker: "OpenMOSS / MOSI.AI",

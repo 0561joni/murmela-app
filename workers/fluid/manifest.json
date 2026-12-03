@@ -3,10 +3,10 @@
   "minimumMacOSVersion": 14,
   "fluidAudio": {
     "repository": "https://github.com/FluidInference/FluidAudio",
-    "tag": "v0.17.5",
-    "revision": "0b1f46289fe27d95b5e66ad8be46e64f5ee02ae7",
+    "tag": "v0.18.5",
+    "revision": "84f3724aa6fd7b53cb90360270acdf0276665fb4",
     "license": "Apache-2.0",
-    "licenseUrl": "https://github.com/FluidInference/FluidAudio/blob/0b1f46289fe27d95b5e66ad8be46e64f5ee02ae7/LICENSE",
+    "licenseUrl": "https://github.com/FluidInference/FluidAudio/blob/84f3724aa6fd7b53cb90360270acdf0276665fb4/LICENSE",
     "traits": []
   },
   "defaultChunkMs": 560,

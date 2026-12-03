@@ -312,12 +312,12 @@ function demoTranslate(request: TextTranslationRequest): Promise<TextTranslation
     const emit = (event: TextTranslationEvent) => demoListeners.forEach((listener) => listener(event));
     const step = () => {
       if (demoCanceled.has(request.requestId)) {
-        resolve({ requestId: request.requestId, modelId: LARGE_TRANSLATION_MODEL_ID, status: "canceled", translated: position, failed: 0, promptVersion: 5 });
+        resolve({ requestId: request.requestId, modelId: LARGE_TRANSLATION_MODEL_ID, status: "canceled", translated: position, failed: 0, promptVersion: 6 });
         return;
       }
       const segment = request.segments[position];
       if (!segment) {
-        resolve({ requestId: request.requestId, modelId: LARGE_TRANSLATION_MODEL_ID, status: "completed", translated: position, failed: 0, promptVersion: 5 });
+        resolve({ requestId: request.requestId, modelId: LARGE_TRANSLATION_MODEL_ID, status: "completed", translated: position, failed: 0, promptVersion: 6 });
         return;
       }
       emit({ kind: "stage", requestId: request.requestId, stage: "translating", index: segment.index, chunkIndex: null, chunkCount: null });

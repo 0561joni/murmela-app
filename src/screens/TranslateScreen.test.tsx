@@ -76,7 +76,7 @@ function translateLikeBackend(request: TextTranslationRequest) {
   for (const segment of request.segments) {
     mocks.listener?.({ kind: "segment", requestId: request.requestId, index: segment.index, text: `EN:${segment.text}`, issues: [] });
   }
-  return Promise.resolve({ requestId: request.requestId, modelId: readyStatus.modelId!, status: "completed", translated: request.segments.length, failed: 0, promptVersion: 5 });
+  return Promise.resolve({ requestId: request.requestId, modelId: readyStatus.modelId!, status: "completed", translated: request.segments.length, failed: 0, promptVersion: 6 });
 }
 
 function renderScreen() {

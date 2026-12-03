@@ -180,6 +180,10 @@ pub mod tap {
     const TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
     const TAP_DISABLED_BY_USER: u32 = 0xFFFF_FFFF;
     const KEYCODE_FIELD: u32 = 9;
+    /// kCGEventSourceStateHIDSystemState: what the keyboard reports now.
+    const HID_SYSTEM_STATE: i32 = 1;
+    /// How often the watchdog looks at the tap (0.1 wake-ups per second).
+    const WATCHDOG_INTERVAL: Duration = Duration::from_secs(10);
     const AUTOREPEAT_FIELD: u32 = 8;
     const FLAG_SECONDARY_FN: u64 = 0x0080_0000;
     const FLAG_RIGHT_OPTION: u64 = 0x0000_0040;
@@ -201,6 +205,8 @@ pub mod tap {
             user_info: *mut c_void,
         ) -> CFMachPortRef;
         fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+        fn CGEventTapIsEnabled(tap: CFMachPortRef) -> bool;
+        fn CGEventSourceFlagsState(state_id: i32) -> u64;
         fn CGEventGetFlags(event: CGEventRef) -> u64;
         fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     }
@@ -251,6 +257,42 @@ pub mod tap {
     }
 
     impl Shared {
+        /// Re-enables a tap macOS switched off without telling us (after sleep,
+        /// or a missed timeout event), and lets go of a dictation key the tap
+        /// still thinks is down although the keyboard says it is up: a key-up
+        /// lost while the tap was off would otherwise leave push-to-talk on.
+        fn check(&self) {
+            if let Ok(tap) = self.tap.lock() {
+                let tap = *tap as CFMachPortRef;
+                if !tap.is_null() && !unsafe { CGEventTapIsEnabled(tap) } {
+                    eprintln!("[key-tap] the event tap was off; enabling it again");
+                    unsafe { CGEventTapEnable(tap, true) };
+                }
+            }
+            let Some(key) = self.key.lock().ok().and_then(|key| *key) else {
+                return;
+            };
+            if !self.down.load(Ordering::SeqCst) {
+                return;
+            }
+            let flags = unsafe { CGEventSourceFlagsState(HID_SYSTEM_STATE) };
+            if key_held(key, flags) {
+                return;
+            }
+            if self.down.swap(false, Ordering::SeqCst) {
+                eprintln!("[key-tap] the dictation key was released while unseen; releasing it now");
+                let action = self
+                    .machine
+                    .lock()
+                    .ok()
+                    .and_then(|mut machine| machine.key_up(Instant::now()));
+                self.prime(false);
+                if let Some(action) = action {
+                    self.sink.act(action);
+                }
+            }
+        }
+
         /// Tells the sink whether the press may still become push-to-talk.
         fn prime(&self, waiting: bool) {
             let was = self.primed.swap(waiting, Ordering::SeqCst);
@@ -306,7 +348,8 @@ pub mod tap {
                 })?;
             if !ready_rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false) {
                 anyhow::bail!(
-                    "KEY_TAP_UNAVAILABLE: Allow Murmela under Privacy & Security → Accessibility to dictate with the 🌐 or Right ⌥ key."
+                    "KEY_TAP_UNAVAILABLE: Allow Murmela under Privacy & Security → {} to dictate with the 🌐 or Right ⌥ key.",
+                    crate::permissions::control_permission_name()
                 );
             }
             let ticker = shared.clone();
@@ -339,6 +382,14 @@ pub mod tap {
                         }
                     }
                 })?;
+            let watched = shared.clone();
+            std::thread::Builder::new()
+                .name("murmela-key-watchdog".into())
+                .spawn(move || loop {
+                    std::thread::sleep(WATCHDOG_INTERVAL);
+                    watched.check();
+                })?;
+            observe_wake(shared.clone());
             Ok(Self { shared })
         }
 
@@ -351,6 +402,53 @@ pub mod tap {
                         *machine = GestureMachine::default();
                     }
                 }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn key_held_for_test(is_fn: bool, flags: u64) -> bool {
+        key_held(if is_fn { Key::Fn } else { Key::RightOption }, flags)
+    }
+
+    fn key_held(key: Key, flags: u64) -> bool {
+        match key {
+            Key::Fn => flags & FLAG_SECONDARY_FN != 0,
+            Key::RightOption => flags & FLAG_RIGHT_OPTION != 0,
+        }
+    }
+
+    /// Runs `check` right after the Mac wakes or the session becomes active
+    /// again, from NSWorkspace's notifications (no polling).
+    fn observe_wake(shared: Arc<Shared>) {
+        use block2::RcBlock;
+        use objc2::msg_send;
+        use objc2::runtime::{AnyClass, AnyObject};
+        use objc2_foundation::NSString;
+        use std::ptr::NonNull;
+
+        unsafe {
+            let Some(class) = AnyClass::get(c"NSWorkspace") else { return };
+            let workspace: *mut AnyObject = msg_send![class, sharedWorkspace];
+            let Some(workspace) = workspace.as_ref() else { return };
+            let center: *mut AnyObject = msg_send![workspace, notificationCenter];
+            let Some(center) = center.as_ref() else { return };
+            for name in [
+                "NSWorkspaceDidWakeNotification",
+                "NSWorkspaceSessionDidBecomeActiveNotification",
+                "NSWorkspaceScreensDidWakeNotification",
+            ] {
+                let shared = shared.clone();
+                let block = RcBlock::new(move |_: NonNull<AnyObject>| shared.check());
+                let name = NSString::from_str(name);
+                // The centre copies the block and keeps it until the app quits.
+                let _: *mut AnyObject = msg_send![
+                    center,
+                    addObserverForName: &*name,
+                    object: std::ptr::null::<AnyObject>(),
+                    queue: std::ptr::null::<AnyObject>(),
+                    usingBlock: &*block
+                ];
             }
         }
     }
@@ -593,6 +691,15 @@ mod tests {
             assert_eq!(m.tick(at(t, 300 + press * 1_500)), None, "still the same dictation");
         }
         assert_eq!(m.key_up(at(t, 20_000)), Some(Action::StopHold), "release pastes in the last language");
+    }
+
+    #[test]
+    fn the_watchdog_reads_each_key_from_its_own_flag() {
+        use tap::key_held_for_test as held;
+        assert!(held(true, 0x0080_0000));
+        assert!(!held(true, 0x0000_0040));
+        assert!(held(false, 0x0000_0040));
+        assert!(!held(false, 0x0080_0000));
     }
 
     #[test]

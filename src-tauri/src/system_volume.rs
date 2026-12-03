@@ -13,6 +13,10 @@ const DUCK_FACTOR: f32 = 0.30;
 pub struct VolumeSnapshot {
     volume: f32,
     muted: bool,
+    /// The output device that was ducked, so a switch during the dictation
+    /// (headphones plugged in) restores the right one. None: set through
+    /// AppleScript, which only knows the current device.
+    device: Option<u32>,
 }
 
 enum VolumeJob {
@@ -21,8 +25,9 @@ enum VolumeJob {
     Flush(SyncSender<()>),
 }
 
-/// Ducks and restores on its own thread, in order, so neither `osascript` run
-/// (about 140 ms each) delays opening the microphone or delivering the text.
+/// Ducks and restores on its own thread, in order, so neither step delays
+/// opening the microphone or delivering the text. CoreAudio first (about a
+/// millisecond); `osascript` (about 140 ms per run) only if CoreAudio refuses.
 pub struct VolumeDucker {
     jobs: Mutex<Sender<VolumeJob>>,
 }
@@ -91,9 +96,19 @@ impl Default for VolumeDucker {
 }
 
 /// Lowers the output volume to 30% of its current level while dictating.
-/// Returns `None` when the output is muted or silent already. Reading and
-/// setting share one `osascript` run.
+/// Returns `None` when the output is muted or silent already.
 fn duck_to_30_percent_of_current() -> Result<Option<VolumeSnapshot>> {
+    match core_audio::duck(DUCK_FACTOR) {
+        Ok(snapshot) => Ok(snapshot),
+        Err(error) => {
+            eprintln!("[volume] CoreAudio unavailable ({error:#}); using AppleScript");
+            duck_with_osascript()
+        }
+    }
+}
+
+/// Reading and setting share one `osascript` run.
+fn duck_with_osascript() -> Result<Option<VolumeSnapshot>> {
     let output = run_osascript(&[
         "set s to get volume settings",
         &format!(
@@ -109,6 +124,9 @@ fn duck_to_30_percent_of_current() -> Result<Option<VolumeSnapshot>> {
 }
 
 fn restore(snapshot: VolumeSnapshot) -> Result<()> {
+    if let Some(device) = snapshot.device {
+        return core_audio::set_volume(device, snapshot.volume);
+    }
     let volume_percent = (snapshot.volume.clamp(0.0, 1.0) * 100.0).round() as u8;
     run_osascript(&[
         &format!("set volume output volume {volume_percent}"),
@@ -165,7 +183,140 @@ fn parse_volume_settings(output: &str) -> Result<VolumeSnapshot> {
     Ok(VolumeSnapshot {
         volume: volume.ok_or_else(|| anyhow!("macOS output volume missing"))?,
         muted: muted.ok_or_else(|| anyhow!("macOS output mute state missing"))?,
+        device: None,
     })
+}
+
+/// The system output volume through CoreAudio, as the volume keys set it:
+/// the device's virtual main volume (AudioToolbox's hardware service), which
+/// also works for devices that only have per-channel volume controls.
+mod core_audio {
+    use std::ffi::c_void;
+
+    use anyhow::{anyhow, Result};
+
+    use super::VolumeSnapshot;
+
+    #[repr(C)]
+    struct PropertyAddress {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+
+    const fn four_cc(code: &[u8; 4]) -> u32 {
+        u32::from_be_bytes(*code)
+    }
+    const SYSTEM_OBJECT: u32 = 1;
+    const DEFAULT_OUTPUT_DEVICE: u32 = four_cc(b"dOut");
+    const VIRTUAL_MAIN_VOLUME: u32 = four_cc(b"vmvc");
+    const MUTE: u32 = four_cc(b"mute");
+    const SCOPE_GLOBAL: u32 = four_cc(b"glob");
+    const SCOPE_OUTPUT: u32 = four_cc(b"outp");
+    const ELEMENT_MAIN: u32 = 0;
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    unsafe extern "C" {
+        fn AudioObjectGetPropertyData(
+            object: u32,
+            address: *const PropertyAddress,
+            qualifier_size: u32,
+            qualifier: *const c_void,
+            data_size: *mut u32,
+            data: *mut c_void,
+        ) -> i32;
+    }
+    #[link(name = "AudioToolbox", kind = "framework")]
+    unsafe extern "C" {
+        fn AudioHardwareServiceGetPropertyData(
+            object: u32,
+            address: *const PropertyAddress,
+            qualifier_size: u32,
+            qualifier: *const c_void,
+            data_size: *mut u32,
+            data: *mut c_void,
+        ) -> i32;
+        fn AudioHardwareServiceSetPropertyData(
+            object: u32,
+            address: *const PropertyAddress,
+            qualifier_size: u32,
+            qualifier: *const c_void,
+            data_size: u32,
+            data: *const c_void,
+        ) -> i32;
+    }
+
+    fn get<T: Default>(
+        read: unsafe extern "C" fn(u32, *const PropertyAddress, u32, *const c_void, *mut u32, *mut c_void) -> i32,
+        object: u32,
+        selector: u32,
+        scope: u32,
+    ) -> Result<T> {
+        let address = PropertyAddress { selector, scope, element: ELEMENT_MAIN };
+        let mut value = T::default();
+        let mut size = std::mem::size_of::<T>() as u32;
+        let status = unsafe {
+            read(object, &address, 0, std::ptr::null(), &mut size, &mut value as *mut T as *mut c_void)
+        };
+        if status != 0 {
+            return Err(anyhow!("CoreAudio status {status} reading {selector:#x}"));
+        }
+        Ok(value)
+    }
+
+    fn default_output() -> Result<u32> {
+        let device: u32 = get(AudioObjectGetPropertyData, SYSTEM_OBJECT, DEFAULT_OUTPUT_DEVICE, SCOPE_GLOBAL)?;
+        if device == 0 {
+            return Err(anyhow!("no default output device"));
+        }
+        Ok(device)
+    }
+
+    pub(super) fn set_volume(device: u32, volume: f32) -> Result<()> {
+        let address = PropertyAddress {
+            selector: VIRTUAL_MAIN_VOLUME,
+            scope: SCOPE_OUTPUT,
+            element: ELEMENT_MAIN,
+        };
+        let volume = volume.clamp(0.0, 1.0);
+        let status = unsafe {
+            AudioHardwareServiceSetPropertyData(
+                device,
+                &address,
+                0,
+                std::ptr::null(),
+                std::mem::size_of::<f32>() as u32,
+                &volume as *const f32 as *const c_void,
+            )
+        };
+        if status != 0 {
+            return Err(anyhow!("CoreAudio status {status} setting the volume"));
+        }
+        Ok(())
+    }
+
+    /// Ducks the current output device to `factor` of its volume. None when
+    /// it is muted or silent already (nothing to restore).
+    pub(super) fn duck(factor: f32) -> Result<Option<VolumeSnapshot>> {
+        let device = default_output()?;
+        let volume: f32 = get(AudioHardwareServiceGetPropertyData, device, VIRTUAL_MAIN_VOLUME, SCOPE_OUTPUT)?;
+        // Devices without a mute control count as not muted.
+        let muted = get::<u32>(AudioObjectGetPropertyData, device, MUTE, SCOPE_OUTPUT).unwrap_or(0) != 0;
+        if muted || volume <= 0.0 {
+            return Ok(None);
+        }
+        set_volume(device, volume * factor)?;
+        Ok(Some(VolumeSnapshot {
+            volume,
+            muted,
+            device: Some(device),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_volume_for_test() -> Result<f32> {
+        get(AudioHardwareServiceGetPropertyData, default_output()?, VIRTUAL_MAIN_VOLUME, SCOPE_OUTPUT)
+    }
 }
 
 #[cfg(test)]
@@ -181,6 +332,17 @@ mod tests {
 
         assert!((parsed.volume - 0.72).abs() < f32::EPSILON);
         assert!(!parsed.muted);
+    }
+
+    /// Reads only; never changes the volume during a test run.
+    #[test]
+    fn core_audio_reads_the_output_volume() {
+        // Machines without an output device (CI) have nothing to read.
+        let read = core_audio::read_volume_for_test();
+        eprintln!("output volume via CoreAudio: {read:?}");
+        if let Ok(volume) = read {
+            assert!((0.0..=1.0).contains(&volume), "{volume}");
+        }
     }
 
     #[test]

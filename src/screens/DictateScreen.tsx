@@ -1,4 +1,6 @@
+import { FixWordArea } from "../components/FixWordArea";
 import { Murmelmeter } from "../components/Murmelmeter";
+import { usePermissionName } from "../hooks/usePermissionName";
 import { HelpHint } from "../components/HelpHint";
 import { TranslationResult } from "../components/TranslationResult";
 import { OUTPUT_MODES } from "../lib/translationApi";
@@ -12,7 +14,7 @@ import {
   ShortcutKeys,
 } from "../components/Feedback";
 import { TranscriptReader } from "../components/TranscriptReader";
-import { getRecordingInputLevel, copyTextToClipboard } from "../lib/api";
+import { getRecordingInputLevel, copyTextToClipboard, listenDictationOverlay } from "../lib/api";
 import { describeError,
   formatShortcutForDisplay,
   isOneKeyShortcut,
@@ -61,6 +63,7 @@ interface Props {
 }
 
 export function DictateScreen(props: Props) {
+  const permissionName = usePermissionName();
   const {
     settings,
     recordingStatus: recording,
@@ -85,6 +88,27 @@ export function DictateScreen(props: Props) {
   const canStop =
     !quickActive &&
     recording?.state === "listening";
+  // The record button on Live dictation: its words appear while you speak.
+  const liveEngine = settings?.quickDictateSelectedModelId === "live-pair";
+  const [liveText, setLiveText] = useState("");
+  useEffect(() => {
+    setLiveText("");
+    if (!canStop || !liveEngine) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listenDictationOverlay((payload) => {
+      if (payload.phase !== "listening" && payload.phase !== "processing") return;
+      setLiveText((payload.liveText ?? "") + (payload.tentativeText ?? ""));
+    }).then((stop) => {
+      if (disposed) stop();
+      else unlisten = stop;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [canStop, liveEngine]);
+  const pastLiveLimit = canStop && liveEngine && (recording?.durationMs ?? 0) >= 300_000;
   const rawError =
     actionError ||
     manual.errorMessage ||
@@ -290,7 +314,7 @@ export function DictateScreen(props: Props) {
           !readiness.accessibilityGranted ? (
             <div className="setup-row">
               <span>
-                Allow Accessibility access so Murmela can paste into other apps and notice your dictation key. Without it, text is copied.
+                Allow {permissionName} access so Murmela can paste into other apps and notice your dictation key. Without it, text is copied.
               </span>
               <Button onClick={() => props.onResolveReadiness("accessibility")}>
                 {props.isPollingAccessibility ? "Check again" : "Grant access"}
@@ -382,6 +406,16 @@ export function DictateScreen(props: Props) {
             />
           ))}
         </div>
+        {canStop && liveEngine && (liveText || pastLiveLimit) ? (
+          <div className="dictate-live" aria-live="polite">
+            {liveText && !pastLiveLimit ? <p className="dictate-live-text">{liveText}</p> : null}
+            {pastLiveLimit ? (
+              <p className="muted">
+                Live text stops at five minutes. Keep going: the whole recording is transcribed when you stop.
+              </p>
+            ) : null}
+          </div>
+        ) : null}
         {canStop || processing || quickActive ? (
           <div className="dictate-stage-actions">
             {canStop ? (
@@ -476,10 +510,10 @@ export function DictateScreen(props: Props) {
               Try speaking closer to the microphone, then record again.
             </p>
           ) : null}
-          {translatedOutput ? <TranslationResult output={translatedOutput} onRetry={props.onRetryTranslation} /> : result ? (
-            <TranscriptReader result={result} />
-          ) : (
-            <p className="transcript-body">{quickText}</p>
+          {translatedOutput ? <TranslationResult output={translatedOutput} onRetry={props.onRetryTranslation} /> : (
+            <FixWordArea>
+              {result ? <TranscriptReader result={result} /> : <p className="transcript-body">{quickText}</p>}
+            </FixWordArea>
           )}
         </section>
       ) : null}

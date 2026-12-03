@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use reqwest::blocking::{Client, Response};
@@ -20,14 +21,18 @@ use crate::asr::{
 use crate::diarization::DIARIZATION_MODEL_ID;
 use crate::network_activity::{self, Destination, Outcome};
 use crate::model_metadata::{
-    capabilities_for_model, MOSS_MODEL_DIR, MOSS_MODEL_ID, MOSS_MODEL_NAME, MOSS_MODEL_REVISION,
-    MOSS_MODEL_SIZE, VIBEVOICE_MODEL_DIR, VIBEVOICE_MODEL_ID, VIBEVOICE_MODEL_NAME,
+    capabilities_for_model, COHERE_ENGINE, COHERE_FILE, COHERE_MODEL_DIR, COHERE_MODEL_ID,
+    COHERE_MODEL_NAME, COHERE_REVISION, COHERE_SIZE, MOSS_GGUF_ENGINE, MOSS_GGUF_MODEL_DIR, MOSS_GGUF_MODEL_ID,
+    MOSS_GGUF_MODEL_NAME, MOSS_GGUF_REVISION, MOSS_GGUF_SIZE, MOSS_MODEL_DIR, MOSS_MODEL_ID,
+    MOSS_MODEL_NAME, MOSS_MODEL_REVISION, MOSS_MODEL_SIZE, VIBEVOICE_MODEL_DIR, VIBEVOICE_MODEL_ID, VIBEVOICE_MODEL_NAME,
     VIBEVOICE_MODEL_REVISION, VIBEVOICE_MODEL_SIZE,
 };
 #[cfg(test)]
 use crate::qwen_asr::QWEN_REQUIRED_ARTIFACTS;
 use crate::qwen_asr::{
-    QWEN_MODEL_DIR, QWEN_MODEL_ID, QWEN_MODEL_NAME, QWEN_MODEL_REVISION, QWEN_TOTAL_SIZE,
+    QWEN_GGUF_ENGINE, QWEN_GGUF_MODEL_DIR, QWEN_GGUF_MODEL_ID, QWEN_GGUF_MODEL_NAME,
+    QWEN_GGUF_REVISION, QWEN_GGUF_SIZE, QWEN_MODEL_DIR, QWEN_MODEL_ID, QWEN_MODEL_NAME,
+    QWEN_MODEL_REVISION, QWEN_TOTAL_SIZE,
 };
 use crate::settings::ModelProfile;
 use crate::storage;
@@ -86,6 +91,10 @@ pub struct DownloadableModel {
     pub capabilities: crate::model_metadata::ModelCapabilities,
     pub license_url: Option<String>,
     pub origin: ModelOrigin,
+    /// A newer download that replaces this one. Set only on retired models,
+    /// which are listed only while installed: they keep working and stay
+    /// deletable, but are no longer offered.
+    pub superseded_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -120,7 +129,8 @@ pub struct ModelDownloadManager {
     db_path: PathBuf,
     engine: Arc<LocalTranscriptionEngine>,
     statuses: Arc<Mutex<HashMap<String, ModelDownloadStatus>>>,
-    active_download: Arc<Mutex<Option<String>>>,
+    /// Models downloading right now; each has its own folder, so several can run at once.
+    active_downloads: Arc<Mutex<HashSet<String>>>,
     cancellation_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
@@ -141,7 +151,7 @@ impl ModelDownloadManager {
             db_path,
             engine,
             statuses: Arc::new(Mutex::new(statuses)),
-            active_download: Arc::new(Mutex::new(None)),
+            active_downloads: Arc::new(Mutex::new(HashSet::new())),
             cancellation_flags: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -188,24 +198,26 @@ impl ModelDownloadManager {
             }
         }
 
-        ensure_disk_space(&spec, &self.models_dir)?;
-
         let mut active = self
-            .active_download
+            .active_downloads
             .lock()
             .map_err(|_| anyhow!("download state is unavailable"))?;
-        if let Some(current) = &*active {
-            if current == model_id {
-                return self
-                    .statuses
-                    .lock()
-                    .ok()
-                    .and_then(|statuses| statuses.get(model_id).cloned())
-                    .ok_or_else(|| anyhow!("Model download state is unavailable."));
-            }
-            return Err(anyhow!("Another model download is already in progress."));
+        if active.contains(model_id) {
+            return self
+                .statuses
+                .lock()
+                .ok()
+                .and_then(|statuses| statuses.get(model_id).cloned())
+                .ok_or_else(|| anyhow!("Model download state is unavailable."));
         }
-        *active = Some(model_id.to_string());
+        // The downloads already running still need their remaining bytes.
+        let reserved = downloadable_specs()
+            .iter()
+            .filter(|other| active.contains(other.id))
+            .map(|other| remaining_download_bytes(other, &self.models_dir))
+            .sum();
+        ensure_disk_space(&spec, &self.models_dir, reserved)?;
+        active.insert(model_id.to_string());
         drop(active);
 
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -222,7 +234,7 @@ impl ModelDownloadManager {
         let db_path = self.db_path.clone();
         let engine = Arc::clone(&self.engine);
         let statuses = Arc::clone(&self.statuses);
-        let active_download = Arc::clone(&self.active_download);
+        let active_downloads = Arc::clone(&self.active_downloads);
         let cancellation_flags = Arc::clone(&self.cancellation_flags);
         thread::spawn(move || {
             let _work = work;
@@ -351,8 +363,8 @@ impl ModelDownloadManager {
                 },
             };
             persist_status(&app, &statuses, status);
-            if let Ok(mut current) = active_download.lock() {
-                *current = None;
+            if let Ok(mut current) = active_downloads.lock() {
+                current.remove(spec.id);
             }
             if let Ok(mut flags) = cancellation_flags.lock() {
                 flags.remove(spec.id);
@@ -366,11 +378,10 @@ impl ModelDownloadManager {
     pub fn delete_model(&self, model_id: &str) -> Result<()> {
         let _work = crate::shutdown::begin_work(false)?;
         if self
-            .active_download
+            .active_downloads
             .lock()
             .map_err(|_| anyhow!("download state is unavailable"))?
-            .as_deref()
-            == Some(model_id)
+            .contains(model_id)
         {
             return Err(anyhow!("MODEL_BUSY: Cancel the download before deleting this model."));
         }
@@ -653,6 +664,12 @@ fn download_model_files(
     Ok(())
 }
 
+/// Retries after a network failure, resuming from the partial file.
+const DOWNLOAD_RETRY_DELAYS: [Duration; 3] =
+    [Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(8)];
+/// A read that brings no bytes for this long counts as a stalled connection.
+const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
 fn download_artifact(
     artifact: &ModelArtifactSpec,
     partial_path: &Path,
@@ -662,13 +679,92 @@ fn download_artifact(
     on_progress: &mut impl FnMut(i64, &str, u32),
     artifact_index: u32,
 ) -> Result<()> {
+    // A partial file that is already complete (the app quit between the last
+    // byte and the rename) only needs its checksum: asking the server for the
+    // bytes after its end cannot succeed and used to restart the download.
+    let existing = partial_path.metadata().map(|value| value.len()).unwrap_or(0);
+    if existing == artifact.size_bytes as u64 {
+        if verify_file(partial_path, artifact)? {
+            on_progress(completed_before + artifact.size_bytes, artifact.path, artifact_index);
+            return Ok(());
+        }
+        fs::remove_file(partial_path)?;
+    }
+    let mut retries = DOWNLOAD_RETRY_DELAYS.iter();
+    loop {
+        match download_artifact_once(
+            artifact,
+            partial_path,
+            completed_before,
+            cancelled,
+            connection,
+            on_progress,
+            artifact_index,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(error) if !is_retryable_download_error(&error) => return Err(error),
+            Err(error) => {
+                let Some(delay) = retries.next() else {
+                    return Err(error);
+                };
+                eprintln!(
+                    "[download] {} failed ({error:#}); retrying in {} s",
+                    artifact.path,
+                    delay.as_secs()
+                );
+                wait_unless_cancelled(*delay, cancelled)?;
+            }
+        }
+    }
+}
+
+/// Network trouble is worth another try; a cancel, a bad checksum or a
+/// client error (404, 403 …) is not.
+fn is_retryable_download_error(error: &anyhow::Error) -> bool {
+    if is_cancelled_error(error) || error.to_string().contains("Checksum mismatch") {
+        return false;
+    }
+    let client_error = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::status)
+            .is_some_and(|status| {
+                status.is_client_error()
+                    && status != StatusCode::REQUEST_TIMEOUT
+                    && status != StatusCode::TOO_MANY_REQUESTS
+            })
+    });
+    !client_error
+}
+
+fn wait_unless_cancelled(delay: Duration, cancelled: &AtomicBool) -> Result<()> {
+    let until = std::time::Instant::now() + delay;
+    while std::time::Instant::now() < until {
+        ensure_not_cancelled(cancelled)?;
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    ensure_not_cancelled(cancelled)
+}
+
+fn download_artifact_once(
+    artifact: &ModelArtifactSpec,
+    partial_path: &Path,
+    completed_before: i64,
+    cancelled: &AtomicBool,
+    connection: &mut network_activity::Connection,
+    on_progress: &mut impl FnMut(i64, &str, u32),
+    artifact_index: u32,
+) -> Result<()> {
     ensure_not_cancelled(cancelled)?;
-    let client = Client::builder().build()?;
+    let client = Client::builder()
+        .timeout(DOWNLOAD_STALL_TIMEOUT)
+        .connect_timeout(Duration::from_secs(20))
+        .build()?;
     let mut existing = partial_path
         .metadata()
         .map(|value| value.len())
         .unwrap_or(0);
-    if existing > artifact.size_bytes as u64 {
+    if existing >= artifact.size_bytes as u64 {
         fs::remove_file(partial_path)?;
         existing = 0;
     }
@@ -849,6 +945,15 @@ pub fn start_background_vad_download(models_dir: PathBuf, db_path: PathBuf) {
     });
 }
 
+/// The Cohere Transcribe file when its download is complete (plan D7).
+pub fn installed_cohere_path(models_dir: &Path) -> Option<PathBuf> {
+    let spec = downloadable_specs()
+        .into_iter()
+        .find(|spec| spec.id == COHERE_MODEL_ID)?;
+    (spec.availability() == ModelAvailability::Available && model_is_installed(&spec, models_dir))
+        .then(|| models_dir.join(COHERE_MODEL_DIR).join(COHERE_FILE))
+}
+
 pub fn installed_vad_model_path(models_dir: &Path) -> Option<PathBuf> {
     let path = models_dir.join(VAD_MODEL_NAME);
     path.is_file().then_some(path)
@@ -902,6 +1007,20 @@ impl DownloadableModelSpec {
                 ModelAvailability::UnsupportedPlatform
             };
         }
+        // The F16 MOSS file needs the moss-transcribe.cpp worker, which left
+        // the app in R4/D5; transcribe.cpp cannot read it.
+        if self.id == MOSS_MODEL_ID {
+            return ModelAvailability::UnsupportedPlatform;
+        }
+        if self.id == QWEN_GGUF_MODEL_ID || self.id == MOSS_GGUF_MODEL_ID || self.id == COHERE_MODEL_ID {
+            return if cfg!(target_arch = "aarch64")
+                && crate::transcribe_helper::executable_path().is_some()
+            {
+                ModelAvailability::Available
+            } else {
+                ModelAvailability::UnsupportedPlatform
+            };
+        }
         if self.capability == ModelCapability::Translation
             && !crate::translation::platform_supported()
         {
@@ -932,6 +1051,27 @@ const QWEN_ARTIFACTS: &[ModelArtifactSpec] = &[
     ModelArtifactSpec { path: "vocab.json", size_bytes: 2_776_833, url: "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/b188e100bd85038c06d2812d24a39776eba774ca/vocab.json?download=true", sha256: "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910" },
     ModelArtifactSpec { path: "merges.txt", size_bytes: 1_671_853, url: "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/b188e100bd85038c06d2812d24a39776eba774ca/merges.txt?download=true", sha256: "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5" },
 ];
+
+const QWEN_GGUF_ARTIFACTS: &[ModelArtifactSpec] = &[ModelArtifactSpec {
+    path: crate::qwen_asr::QWEN_GGUF_FILE,
+    size_bytes: QWEN_GGUF_SIZE,
+    url: "https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf/resolve/0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f/Qwen3-ASR-1.7B-Q6_K.gguf?download=true",
+    sha256: crate::qwen_asr::QWEN_GGUF_SHA256,
+}];
+
+const COHERE_ARTIFACTS: &[ModelArtifactSpec] = &[ModelArtifactSpec {
+    path: COHERE_FILE,
+    size_bytes: COHERE_SIZE,
+    url: "https://huggingface.co/handy-computer/cohere-transcribe-03-2026-gguf/resolve/7353b6040bdc1be9e5a3823d99d5fe12afe88264/cohere-transcribe-03-2026-Q6_K.gguf?download=true",
+    sha256: crate::model_metadata::COHERE_SHA256,
+}];
+
+const MOSS_GGUF_ARTIFACTS: &[ModelArtifactSpec] = &[ModelArtifactSpec {
+    path: crate::model_metadata::MOSS_GGUF_FILE,
+    size_bytes: MOSS_GGUF_SIZE,
+    url: "https://huggingface.co/handy-computer/moss-transcribe-diarize-gguf/resolve/5780e665a3eb60694e0402ed25b6775ee587681b/MOSS-Transcribe-Diarize-Q8_0.gguf?download=true",
+    sha256: crate::model_metadata::MOSS_GGUF_SHA256,
+}];
 
 const DIARIZATION_ARTIFACTS: &[ModelArtifactSpec] = &[
     ModelArtifactSpec {
@@ -1046,6 +1186,19 @@ fn downloadable_specs() -> Vec<DownloadableModelSpec> {
         ),
         whisper_turbo_spec(),
         DownloadableModelSpec {
+            id: QWEN_GGUF_MODEL_ID,
+            engine: QWEN_GGUF_ENGINE,
+            model_name: QWEN_GGUF_MODEL_NAME,
+            description: "High-quality multilingual and code-switch transcription with dictionary-aware spelling prompts. Runs on the Mac's graphics processor.",
+            requirements: Some("Apple Silicon · about 0.5 GB of memory while loaded"),
+            size_bytes: QWEN_GGUF_SIZE,
+            profile: ModelProfile::Accurate,
+            layout: InstallLayout::Directory { directory_name: QWEN_GGUF_MODEL_DIR },
+            revision: Some(QWEN_GGUF_REVISION),
+            artifacts: QWEN_GGUF_ARTIFACTS,
+            capability: ModelCapability::Asr,
+        },
+        DownloadableModelSpec {
             id: QWEN_MODEL_ID,
             engine: "qwen3_asr_c",
             model_name: QWEN_MODEL_NAME,
@@ -1056,6 +1209,32 @@ fn downloadable_specs() -> Vec<DownloadableModelSpec> {
             layout: InstallLayout::Directory { directory_name: QWEN_MODEL_DIR },
             revision: Some(QWEN_MODEL_REVISION),
             artifacts: QWEN_ARTIFACTS,
+            capability: ModelCapability::Asr,
+        },
+        DownloadableModelSpec {
+            id: COHERE_MODEL_ID,
+            engine: COHERE_ENGINE,
+            model_name: COHERE_MODEL_NAME,
+            description: "Makes Live dictation's final text more accurate: after you release the key, Cohere Transcribe writes the text again on the Mac's graphics processor. You still see words while you speak.",
+            requirements: Some("Apple Silicon · Live dictation · about 2 GB of memory while loaded · 14 languages"),
+            size_bytes: COHERE_SIZE,
+            profile: ModelProfile::Accurate,
+            layout: InstallLayout::Directory { directory_name: COHERE_MODEL_DIR },
+            revision: Some(COHERE_REVISION),
+            artifacts: COHERE_ARTIFACTS,
+            capability: ModelCapability::Asr,
+        },
+        DownloadableModelSpec {
+            id: MOSS_GGUF_MODEL_ID,
+            engine: MOSS_GGUF_ENGINE,
+            model_name: MOSS_GGUF_MODEL_NAME,
+            description: "Long-form transcription with built-in speaker identification, timestamps, and vocabulary hotwords. Runs on the Mac's graphics processor.",
+            requirements: Some("Apple Silicon · up to 90 minutes · speaker identification built in"),
+            size_bytes: MOSS_GGUF_SIZE,
+            profile: ModelProfile::Accurate,
+            layout: InstallLayout::Directory { directory_name: MOSS_GGUF_MODEL_DIR },
+            revision: Some(MOSS_GGUF_REVISION),
+            artifacts: MOSS_GGUF_ARTIFACTS,
             capability: ModelCapability::Asr,
         },
         DownloadableModelSpec {
@@ -1155,7 +1334,8 @@ fn model_license_url(id: &str) -> Option<&'static str> {
             Some("https://ai.google.dev/gemma/terms")
         }
         VIBEVOICE_MODEL_ID => Some("https://github.com/microsoft/VibeVoice/blob/main/LICENSE"),
-        QWEN_MODEL_ID | MOSS_MODEL_ID | DIARIZATION_MODEL_ID => {
+        QWEN_MODEL_ID | QWEN_GGUF_MODEL_ID | MOSS_MODEL_ID | MOSS_GGUF_MODEL_ID
+        | COHERE_MODEL_ID | DIARIZATION_MODEL_ID => {
             Some("https://www.apache.org/licenses/LICENSE-2.0")
         }
         id if id.starts_with("ggml-") => Some("https://github.com/openai/whisper/blob/main/LICENSE"),
@@ -1163,11 +1343,31 @@ fn model_license_url(id: &str) -> Option<&'static str> {
     }
 }
 
+/// The download that replaces a retired one:
+/// - the BF16 Qwen gives way to the GPU build wherever that runs (decision 5);
+///   installed copies keep working;
+/// - the F16 MOSS gives way to MOSS on transcribe.cpp (R4/D5); installed
+///   copies can no longer run and are listed only so they can be deleted.
+fn superseded_by(spec: &DownloadableModelSpec, specs: &[DownloadableModelSpec]) -> Option<&'static str> {
+    let replacement = match spec.id {
+        QWEN_MODEL_ID => QWEN_GGUF_MODEL_ID,
+        MOSS_MODEL_ID => MOSS_GGUF_MODEL_ID,
+        _ => return None,
+    };
+    specs
+        .iter()
+        .find(|candidate| candidate.id == replacement)
+        .filter(|candidate| candidate.availability() == ModelAvailability::Available)
+        .map(|candidate| candidate.id)
+}
+
 pub fn list_downloadable_models(models_dir: Option<&Path>) -> Vec<DownloadableModel> {
     let specs = downloadable_specs();
     let mut models: Vec<DownloadableModel> = specs
         .iter()
         .map(|spec| (spec, models_dir.is_some_and(|dir| model_is_installed(spec, dir))))
+        // A retired download is listed only while it is installed.
+        .filter(|(spec, installed)| *installed || superseded_by(spec, &specs).is_none())
         .map(|(spec, installed)| DownloadableModel {
             id: spec.id.to_string(),
             engine: spec.engine.to_string(),
@@ -1182,6 +1382,8 @@ pub fn list_downloadable_models(models_dir: Option<&Path>) -> Vec<DownloadableMo
                     if spec.id == VIBEVOICE_MODEL_ID {
                         crate::model_metadata::vibevoice_unavailable_reason()
                             .unwrap_or("The bundled VibeVoice worker is missing from this build.")
+                    } else if spec.id == MOSS_MODEL_ID {
+                        "Replaced by the faster MOSS that runs on the graphics processor. Download that one; this copy can be deleted."
                     } else {
                         "This runtime is not supported on the current platform."
                     }
@@ -1195,6 +1397,7 @@ pub fn list_downloadable_models(models_dir: Option<&Path>) -> Vec<DownloadableMo
             capabilities: capabilities_for_model(spec.id, spec.engine),
             license_url: model_license_url(spec.id).map(Into::into),
             origin: ModelOrigin::Catalog,
+            superseded_by: superseded_by(spec, &specs).map(str::to_string),
         })
         .collect();
     if let Some(dir) = models_dir {
@@ -1211,6 +1414,7 @@ pub fn list_downloadable_models(models_dir: Option<&Path>) -> Vec<DownloadableMo
             capabilities: model.capabilities.clone(),
             license_url: None,
             origin: ModelOrigin::Custom,
+            superseded_by: None,
             id: model.id,
             engine: model.engine,
             model_name: model.model_name,
@@ -1270,17 +1474,17 @@ fn deletion_target(
 const DOWNLOAD_DISK_HEADROOM_BYTES: u64 = 1_000_000_000;
 
 /// Refuses a download up front when the models volume cannot hold the rest of
-/// it, instead of failing partway with a full disk.
-fn ensure_disk_space(spec: &DownloadableModelSpec, models_dir: &Path) -> Result<()> {
+/// it, instead of failing partway with a full disk. `reserved` is what the
+/// downloads already running will still write.
+fn ensure_disk_space(spec: &DownloadableModelSpec, models_dir: &Path, reserved: u64) -> Result<()> {
     if model_is_installed(spec, models_dir) {
         return Ok(());
     }
     let Ok(available) = fs2::available_space(models_dir) else {
         return Ok(());
     };
-    let remaining = (spec.size_bytes.max(0) as u64)
-        .saturating_sub(partial_download_bytes(spec, models_dir));
-    let needed = remaining + DOWNLOAD_DISK_HEADROOM_BYTES;
+    let available = available.saturating_sub(reserved);
+    let needed = remaining_download_bytes(spec, models_dir) + DOWNLOAD_DISK_HEADROOM_BYTES;
     if available < needed {
         return Err(anyhow!(
             "DISK_SPACE_LOW: {} needs about {} of free disk space, but only {} is available. Free up space and try again.",
@@ -1290,6 +1494,11 @@ fn ensure_disk_space(spec: &DownloadableModelSpec, models_dir: &Path) -> Result<
         ));
     }
     Ok(())
+}
+
+/// Bytes a download still has to write.
+fn remaining_download_bytes(spec: &DownloadableModelSpec, models_dir: &Path) -> u64 {
+    (spec.size_bytes.max(0) as u64).saturating_sub(partial_download_bytes(spec, models_dir))
 }
 
 /// Bytes a previous, interrupted download already left on disk.
@@ -1375,7 +1584,7 @@ pub fn discover_native_asr_models(models_dir: &Path) -> Vec<InstalledModel> {
         .filter(|spec| {
             matches!(
                 spec.id,
-                MOSS_MODEL_ID | VIBEVOICE_MODEL_ID | crate::live_pair::MODEL_ID
+                MOSS_MODEL_ID | MOSS_GGUF_MODEL_ID | VIBEVOICE_MODEL_ID | crate::live_pair::MODEL_ID
             )
         })
         .filter(|spec| spec.availability() == ModelAvailability::Available)
@@ -1411,6 +1620,50 @@ mod tests {
     use super::*;
 
     const TEST_HASH: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+    #[test]
+    fn a_complete_partial_file_is_verified_instead_of_downloaded_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join("model.bin.part");
+        fs::write(&partial, b"hello").unwrap();
+        let artifact = ModelArtifactSpec {
+            path: "model.bin",
+            size_bytes: 5,
+            // Nothing listens here: any request would fail the test.
+            url: "http://127.0.0.1:9/never-requested",
+            sha256: TEST_HASH,
+        };
+        let db = dir.path().join("network.sqlite");
+        let mut connection =
+            network_activity::Connection::begin(&db, network_activity::Destination::HuggingFace, "test");
+        let mut reported = 0;
+        download_artifact(
+            &artifact,
+            &partial,
+            10,
+            &AtomicBool::new(false),
+            &mut connection,
+            &mut |bytes, _, _| reported = bytes,
+            1,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&partial).unwrap(), b"hello");
+        assert_eq!(reported, 15);
+    }
+
+    #[test]
+    fn only_network_trouble_is_retried() {
+        assert!(is_retryable_download_error(&anyhow!("failed to download https://example.com/x")));
+        assert!(is_retryable_download_error(&anyhow!(
+            "Size mismatch for x: expected 5 bytes but received 3."
+        )));
+        assert!(!is_retryable_download_error(&anyhow!(
+            "MODEL_DOWNLOAD_CANCELED: download canceled"
+        )));
+        assert!(!is_retryable_download_error(&anyhow!(
+            "Checksum mismatch for x. The partial download was removed; retry the model download."
+        )));
+    }
 
     fn test_directory_spec(
         id: &'static str,
@@ -1469,6 +1722,143 @@ mod tests {
             assert_eq!(artifact.size_bytes, *size);
             assert_eq!(artifact.sha256, *sha256);
         }
+    }
+
+    #[test]
+    fn qwen_gguf_download_matches_what_discovery_checks() {
+        let spec = downloadable_specs()
+            .into_iter()
+            .find(|spec| spec.id == QWEN_GGUF_MODEL_ID)
+            .expect("Qwen GGUF");
+        assert_eq!(spec.engine, QWEN_GGUF_ENGINE);
+        assert_eq!(spec.revision, Some(QWEN_GGUF_REVISION));
+        assert!(spec.artifacts[0].url.contains(QWEN_GGUF_REVISION));
+        let required = crate::qwen_asr::QWEN_GGUF_REQUIRED_ARTIFACTS;
+        assert_eq!(spec.artifacts.len(), required.len());
+        for (artifact, (path, size, sha256)) in spec.artifacts.iter().zip(required) {
+            assert_eq!((artifact.path, artifact.size_bytes, artifact.sha256), (*path, *size, *sha256));
+        }
+        assert_eq!(model_license_url(QWEN_GGUF_MODEL_ID), model_license_url(QWEN_MODEL_ID));
+    }
+
+    #[test]
+    fn an_installed_gguf_is_discovered_and_listed_as_installed() {
+        let models_dir = std::env::temp_dir().join(format!("murmela-gguf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&models_dir);
+        let spec = downloadable_specs()
+            .into_iter()
+            .find(|spec| spec.id == QWEN_GGUF_MODEL_ID)
+            .unwrap();
+        let package = models_dir.join(QWEN_GGUF_MODEL_DIR);
+        fs::create_dir_all(&package).unwrap();
+        // Sparse placeholder of the pinned size: discovery checks the install
+        // record and sizes, like for every package.
+        File::create(package.join(crate::qwen_asr::QWEN_GGUF_FILE))
+            .unwrap()
+            .set_len(QWEN_GGUF_SIZE as u64)
+            .unwrap();
+        assert!(crate::qwen_asr::discover_gguf_model(&models_dir).unwrap().is_none(), "no record yet");
+        write_completion_manifest(&spec, &package).unwrap();
+        let model = crate::qwen_asr::discover_gguf_model(&models_dir).unwrap().expect("discovered");
+        assert_eq!(model.engine, QWEN_GGUF_ENGINE);
+        assert!(model.local_path.ends_with(crate::qwen_asr::QWEN_GGUF_FILE));
+        let listed = list_downloadable_models(Some(&models_dir));
+        assert!(listed.iter().any(|entry| entry.id == QWEN_GGUF_MODEL_ID && entry.installed));
+        let installed = crate::asr::discover_installed_models(&models_dir).unwrap();
+        assert!(installed.iter().any(|entry| entry.id == QWEN_GGUF_MODEL_ID));
+        fs::remove_dir_all(&models_dir).unwrap();
+    }
+
+    #[test]
+    fn the_bf16_qwen_is_retired_only_where_the_gpu_build_runs() {
+        let specs = downloadable_specs();
+        let bf16 = specs.iter().find(|spec| spec.id == QWEN_MODEL_ID).unwrap();
+        let gguf = specs.iter().find(|spec| spec.id == QWEN_GGUF_MODEL_ID).unwrap();
+        let listed = |id: &str| list_downloadable_models(None).iter().any(|model| model.id == id);
+        if gguf.availability() == ModelAvailability::Available {
+            assert_eq!(superseded_by(bf16, &specs), Some(QWEN_GGUF_MODEL_ID));
+            assert!(!listed(QWEN_MODEL_ID), "not offered once retired");
+        } else {
+            assert_eq!(superseded_by(bf16, &specs), None);
+            assert!(listed(QWEN_MODEL_ID), "still offered without the GPU helper");
+        }
+        assert_eq!(superseded_by(gguf, &specs), None);
+        assert!(listed(QWEN_GGUF_MODEL_ID));
+    }
+
+    #[test]
+    fn cohere_is_a_download_for_the_live_pair_and_never_an_engine() {
+        let specs = downloadable_specs();
+        let spec = specs.iter().find(|spec| spec.id == COHERE_MODEL_ID).expect("Cohere");
+        assert_eq!(spec.artifacts[0].path, COHERE_FILE);
+        assert_eq!(spec.artifacts[0].size_bytes, COHERE_SIZE);
+        assert!(spec.artifacts[0].url.contains(COHERE_REVISION));
+        assert_eq!(model_license_url(COHERE_MODEL_ID), Some("https://www.apache.org/licenses/LICENSE-2.0"));
+        let models_dir = std::env::temp_dir().join(format!("murmela-cohere-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&models_dir);
+        assert!(installed_cohere_path(&models_dir).is_none());
+        let package = models_dir.join(COHERE_MODEL_DIR);
+        fs::create_dir_all(&package).unwrap();
+        File::create(package.join(COHERE_FILE)).unwrap().set_len(COHERE_SIZE as u64).unwrap();
+        write_completion_manifest(spec, &package).unwrap();
+        if spec.availability() == ModelAvailability::Available {
+            assert_eq!(installed_cohere_path(&models_dir), Some(package.join(COHERE_FILE)));
+            assert!(list_downloadable_models(Some(&models_dir)).iter().any(|m| m.id == COHERE_MODEL_ID && m.installed));
+        }
+        // Never offered as a dictation or file engine.
+        let installed = crate::asr::discover_installed_models(&models_dir).unwrap();
+        assert!(!installed.iter().any(|model| model.id == COHERE_MODEL_ID));
+        fs::remove_dir_all(&models_dir).unwrap();
+    }
+
+    #[test]
+    fn moss_on_the_gpu_is_a_download_and_the_f16_moss_is_retired() {
+        let specs = downloadable_specs();
+        let gguf = specs.iter().find(|spec| spec.id == MOSS_GGUF_MODEL_ID).expect("MOSS GGUF");
+        assert_eq!(gguf.engine, MOSS_GGUF_ENGINE);
+        assert_eq!(gguf.artifacts.len(), 1);
+        assert_eq!(gguf.artifacts[0].path, crate::model_metadata::MOSS_GGUF_FILE);
+        assert_eq!(gguf.artifacts[0].size_bytes, MOSS_GGUF_SIZE);
+        assert!(gguf.artifacts[0].url.contains(MOSS_GGUF_REVISION));
+        assert_eq!(gguf.artifacts[0].sha256, crate::model_metadata::MOSS_GGUF_SHA256);
+        assert!(capabilities_for_model(MOSS_GGUF_MODEL_ID, MOSS_GGUF_ENGINE).native_diarization);
+
+        // The F16 file needs the retired worker: never runnable, offered or
+        // discovered; listed while installed so it can be deleted.
+        let f16 = specs.iter().find(|spec| spec.id == MOSS_MODEL_ID).unwrap();
+        assert_eq!(f16.availability(), ModelAvailability::UnsupportedPlatform);
+        assert!(!crate::native_asr::worker_available(MOSS_MODEL_ID));
+        if gguf.availability() == ModelAvailability::Available {
+            assert_eq!(superseded_by(f16, &specs), Some(MOSS_GGUF_MODEL_ID));
+            assert!(!list_downloadable_models(None).iter().any(|model| model.id == MOSS_MODEL_ID));
+        }
+
+        let models_dir = std::env::temp_dir().join(format!("murmela-moss-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&models_dir);
+        for spec in [gguf, f16] {
+            let package = models_dir.join(match spec.layout {
+                InstallLayout::Directory { directory_name } => directory_name,
+                _ => unreachable!(),
+            });
+            fs::create_dir_all(&package).unwrap();
+            File::create(package.join(spec.artifacts[0].path))
+                .unwrap()
+                .set_len(spec.artifacts[0].size_bytes as u64)
+                .unwrap();
+            write_completion_manifest(spec, &package).unwrap();
+        }
+        let installed = crate::asr::discover_installed_models(&models_dir).unwrap();
+        assert!(!installed.iter().any(|model| model.id == MOSS_MODEL_ID), "F16 MOSS cannot run");
+        if gguf.availability() == ModelAvailability::Available {
+            let moss = installed.iter().find(|model| model.id == MOSS_GGUF_MODEL_ID).expect("GPU MOSS");
+            assert_eq!(moss.engine, MOSS_GGUF_ENGINE);
+            let listed = list_downloadable_models(Some(&models_dir));
+            let old = listed.iter().find(|model| model.id == MOSS_MODEL_ID).expect("listed while installed");
+            assert!(old.installed);
+            assert_eq!(old.superseded_by.as_deref(), Some(MOSS_GGUF_MODEL_ID));
+            assert!(old.availability_reason.as_deref().unwrap().contains("Replaced"));
+        }
+        fs::remove_dir_all(&models_dir).unwrap();
     }
 
     #[test]

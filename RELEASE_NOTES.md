@@ -1,5 +1,33 @@
 # Release notes
 
+## Murmela 1.4.0: much faster, on your Mac's graphics chip
+
+### Faster
+- Qwen, MOSS and Whisper now run on your Mac's graphics chip. A Qwen dictation is ready about 0.7 seconds after you let go instead of 2.5, and long files are transcribed about five times faster. MOSS transcribes files with speakers about 13 times faster and needs less than half the memory. Whisper is ready in 0.7 seconds instead of 1.3.
+- Get the new Qwen (1.7 GB) and MOSS (1 GB) in Settings → Engines. Your older copies keep working until you delete them; their cards say when that's safe.
+- The record button on the Dictate screen can now use Live dictation: your words appear while you speak, and the text is ready about a quarter of a second after you stop. Recordings longer than five minutes are finished with Qwen or Whisper when you stop.
+- A file being transcribed with Qwen, MOSS or Whisper pauses while you dictate, so the dictation is as quick as ever, and the file carries on afterwards.
+- Several engines can download at the same time. An interrupted download picks up where it stopped.
+
+### More accurate text
+- New, optional: Cohere Transcribe writes Live dictation's text again after you let go, with about a quarter fewer mistakes, for about 0.3 seconds more. In long dictations it writes while you speak, so even a four-minute dictation is ready in about a second. Download it (2 GB) in Settings → Advanced → Live dictation tuning.
+- Filler words such as "uh", "um", "äh" and "euh", and stutters like "the the the", are removed from dictations. File transcripts stay word for word. Switch it off in Settings → Dictation.
+- Dictations longer than 30 seconds get paragraphs. If you like, Murmela adds a space after pasted text.
+- Dictionary: terms that were heard close to how they sound are corrected too ("Correct close matches"). Select a word in a transcript or in your last dictation and choose "Always write it as …" to teach Murmela a spelling in one step.
+- Cleaner sound from 48 kHz microphones: Live dictation makes about 10% fewer mistakes. When one input of your microphone carries your voice, Murmela uses that one alone.
+- Speak a language that Live dictation and Qwen don't know, such as Hebrew, Catalan or Norwegian? Pick it under Settings → Dictation → Language you speak, and Murmela offers Whisper Turbo for it.
+
+### Fewer surprises
+- Murmela now knows whether the app you dictate into really took the text. If it didn't, the pill says "Copied · Paste manually" instead of "Pasted", and the text stays on your clipboard.
+- Pasting no longer freezes Murmela's window, works with keyboard layouts such as Dvorak, and the pill shows over full-screen apps. Text Murmela pastes is marked as private, so clipboard managers that respect this leave it out.
+- If Live dictation fails, your recording is transcribed with Qwen or Whisper instead of being lost.
+- A press of the dictation key while Murmela is still writing is kept and starts right after. Recordings longer than 10 seconds need Esc twice to be thrown away.
+- When a password field or an app like 1Password blocks Esc, the pill says so. It also names the microphone when Murmela uses a different one than last time.
+- Library: delete old dictations automatically after a day, a week, a month, three months or a year (Settings → General).
+- Send feedback can include a diagnostics report about your setup. It is off by default and shown in full before you send; it never contains recordings, text or Dictionary terms.
+- Translation: German or English dictations into French or Argentinian Spanish use the formal or plural form when you clearly speak that way, and times like "7.30" are no longer rejected when they become "7:30".
+- The welcome setup picks up where it was after Murmela quits, offers to open Murmela at login, and offers Right Option on keyboards without a 🌐 fn key.
+
 ## Murmela 1.3.3: quicker, lighter
 
 - Whisper transcribes about 20% faster, in dictation and for files, with the same accuracy.

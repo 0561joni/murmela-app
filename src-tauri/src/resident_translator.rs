@@ -57,13 +57,14 @@ impl TranslatorProcess {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         crate::managed_process::isolate(&mut command);
         let mut child = ManagedChild::new(
             command
                 .spawn()
                 .context("Could not start translation runtime")?,
         );
+        crate::managed_process::drain_stderr(&mut child.0, "translator");
         let stdin = child
             .0
             .stdin
