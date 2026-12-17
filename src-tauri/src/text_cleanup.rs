@@ -55,13 +55,13 @@ fn primary_language(code: &str) -> &str {
 
 /// One whitespace-separated token: leading punctuation, the word, trailing
 /// punctuation.
-struct Token<'a> {
-    lead: &'a str,
-    core: &'a str,
-    tail: &'a str,
+pub(crate) struct Token<'a> {
+    pub(crate) lead: &'a str,
+    pub(crate) core: &'a str,
+    pub(crate) tail: &'a str,
 }
 
-fn split_token(token: &str) -> Token<'_> {
+pub(crate) fn split_token(token: &str) -> Token<'_> {
     let start = token
         .char_indices()
         .find(|(_, c)| c.is_alphanumeric())

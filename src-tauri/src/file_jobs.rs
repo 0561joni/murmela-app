@@ -576,7 +576,7 @@ impl FileTranscriptionController {
             Ordering::SeqCst,
         );
         if vibevoice {
-            // VibeVoice needs about 14 GB; never let it compete with a loaded translation model.
+            // VibeVoice needs about 11–13 GB; never let it compete with a loaded translation model.
             if let Some(state) = self.app.try_state::<crate::app_state::AppState>() {
                 state.translation.release_translation_model();
             }
@@ -1880,7 +1880,7 @@ fn resolve_model_id_for_job(
 
 /// Engines whose file runs may pause for a dictation (plan B8): the GPU
 /// engines of about 1–2 GB, so a dictation's model fits beside the paused
-/// one. Not VibeVoice (about 14 GB) and not the CPU Qwen, whose 4.7 GB runs
+/// one. Not VibeVoice (about 11 GB) and not the CPU Qwen, whose 4.7 GB runs
 /// are kept one at a time by a lock file.
 fn can_pause_for_dictation(engine: &str) -> bool {
     matches!(

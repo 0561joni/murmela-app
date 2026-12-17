@@ -12,7 +12,8 @@ import {
 const MODEL_CASES = [
   ["moss-transcribe-diarize-q8-0", "MOSS-Transcribe-Diarize Q8_0", "MOSS with speakers", 3, 3.5],
   ["moss-transcribe-diarize-0.9b-f16", "MOSS Transcribe + Diarize 0.9B F16", "MOSS · older CPU version", 1, 3.5],
-  ["vibevoice-asr-8bit-mlx", "VibeVoice-ASR 8-bit MLX", "VibeVoice · Experimental", 1, 5],
+  ["vibevoice-asr-6bit-mlx", "VibeVoice-ASR 6-bit MLX", "VibeVoice · Experimental", 1, 5],
+  ["vibevoice-asr-8bit-mlx", "VibeVoice-ASR 8-bit MLX", "VibeVoice · older 8-bit version", 1, 5],
   ["qwen3-asr-1.7b-q6-k", "Qwen3-ASR-1.7B-Q6_K", "Qwen", 3.5, 3],
   ["qwen3-asr-1.7b-bf16", "Qwen3-ASR-1.7B", "Qwen · older CPU version", 2, 3],
   ["live-pair", "Live pair · Nemotron + Parakeet", "Live dictation", 5, 4],
@@ -63,8 +64,10 @@ describe("model presentation", () => {
     expect(isModelRecommended(medium, "shortcut_dictation")).toBe(false);
     expect(isModelRecommended(turbo, "shortcut_dictation")).toBe(false);
     expect(moss.recommendedFor).toEqual([]);
-    const vibevoice = getModelPresentation(installedModel("vibevoice-asr-8bit-mlx", "VibeVoice-ASR 8-bit MLX"));
+    const vibevoice = getModelPresentation(installedModel("vibevoice-asr-6bit-mlx", "VibeVoice-ASR 6-bit MLX"));
     expect(isModelRecommended(vibevoice, "file_transcription")).toBe(true);
+    const olderVibeVoice = getModelPresentation(installedModel("vibevoice-asr-8bit-mlx", "VibeVoice-ASR 8-bit MLX"));
+    expect(isModelRecommended(olderVibeVoice, "file_transcription")).toBe(false);
   });
 
   it("spreads the catalog ratings over the whole scale", () => {

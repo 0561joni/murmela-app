@@ -6,14 +6,15 @@
 //! plan (Free, Pro or Lifetime), as the window says. Nothing is sent in the background.
 //!
 //! Sending feedback once makes the user a Murmela Insider: they may turn on early-access updates (see updates.rs).
-//! This module also decides when to ask once for feedback, after Murmela has been in real use for a while.
+//! This module also decides when to ask for feedback: at most twice, only once Murmela has become part of the
+//! user's day, and never again once they have sent something.
 
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection as Database, OptionalExtension};
+use rusqlite::{params, Connection as Database};
 use serde::{Deserialize, Serialize};
 
 use crate::network_activity::{self, Destination, Outcome};
@@ -21,11 +22,16 @@ use crate::storage::open_connection_by_path;
 
 pub const FEEDBACK_URL: &str = "https://murmela.com/api/feedback";
 const MAX_MESSAGE: usize = 5000;
-/// Ask once after this many dictations…
-const PROMPT_AFTER_DICTATIONS: i64 = 20;
-/// …or after this many days with at least a few dictations.
-const PROMPT_AFTER_DAYS: i64 = 7;
-const PROMPT_MIN_DICTATIONS: i64 = 3;
+/// First ask: dictated on this many different days…
+const FIRST_ASK_ACTIVE_DAYS: i64 = 5;
+/// …and this many words in all (about 15 minutes of speaking), so it has really been used, not just tried.
+const FIRST_ASK_WORDS: i64 = 2_000;
+/// Second (and last) ask, only after "Not now" on the first: this long after that…
+const SECOND_ASK_AFTER_DAYS: i64 = 30;
+/// …with dictation on this many different days since, so it is still in daily use.
+const SECOND_ASK_ACTIVE_DAYS: i64 = 8;
+/// Never more than this many asks; sending feedback in any way ends them for good.
+const MAX_ASKS: i64 = 2;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,8 +55,13 @@ const MAX_DIAGNOSTICS: usize = 20_000;
 pub struct FeedbackStatus {
     /// How many messages this Mac has sent.
     pub sent_count: i64,
-    /// Show the one-time "What would make Murmela better?" card now.
+    /// Show the "How could Murmela be even more useful?" card now.
     pub prompt_due: bool,
+    /// Which ask the card is (1 or 2), 0 when it isn't due.
+    pub prompt_round: i64,
+    /// Words dictated so far and on how many days, for the card's wording.
+    pub dictated_words: i64,
+    pub active_days: i64,
     /// Sent feedback at least once, so early-access updates may be turned on.
     pub insider: bool,
     /// Early-access (Insider) updates are on.
@@ -72,58 +83,100 @@ pub fn ensure_schema(connection: &Database) -> Result<()> {
         "INSERT OR IGNORE INTO feedback_state (id, first_seen_at) VALUES (1, ?1)",
         params![Utc::now().to_rfc3339()],
     )?;
+    let has_dismiss_count = connection
+        .prepare("SELECT 1 FROM pragma_table_info('feedback_state') WHERE name = 'prompt_dismiss_count'")?
+        .exists([])?;
+    if !has_dismiss_count {
+        // Before 1.5 there was one ask; whoever said "Not now" to it has used up the first of two.
+        connection.execute_batch(
+            "ALTER TABLE feedback_state ADD COLUMN prompt_dismiss_count INTEGER NOT NULL DEFAULT 0;
+             UPDATE feedback_state SET prompt_dismiss_count = 1 WHERE prompt_dismissed_at IS NOT NULL;",
+        )?;
+    }
     Ok(())
 }
 
 struct State {
-    first_seen_at: String,
     sent_count: i64,
-    prompt_dismissed: bool,
+    /// How many times the user said "Not now".
+    dismiss_count: i64,
+    /// When they last said it.
+    last_dismissed_at: Option<DateTime<Utc>>,
     insider_updates: bool,
 }
 
 fn load(connection: &Database) -> Result<State> {
     ensure_schema(connection)?;
     Ok(connection.query_row(
-        "SELECT first_seen_at, sent_count, prompt_dismissed_at, insider_updates FROM feedback_state WHERE id = 1",
+        "SELECT sent_count, prompt_dismiss_count, prompt_dismissed_at, insider_updates FROM feedback_state WHERE id = 1",
         [],
         |row| {
             Ok(State {
-                first_seen_at: row.get(0)?,
-                sent_count: row.get(1)?,
-                prompt_dismissed: row.get::<_, Option<String>>(2)?.is_some(),
+                sent_count: row.get(0)?,
+                dismiss_count: row.get(1)?,
+                last_dismissed_at: row
+                    .get::<_, Option<String>>(2)?
+                    .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
+                    .map(|at| at.with_timezone(&Utc)),
                 insider_updates: row.get::<_, i64>(3)? != 0,
             })
         },
     )?)
 }
 
-fn total_dictations(connection: &Database) -> Result<i64> {
-    let total: Option<i64> = connection
-        .query_row("SELECT SUM(dictations) FROM dictation_stats", [], |row| row.get(0))
-        .optional()?
-        .flatten();
-    Ok(total.unwrap_or(0))
+/// How much Murmela has been used, from the Murmelmeter's daily totals (aggregates only, never text).
+#[derive(Debug, Clone, Copy, Default)]
+struct Usage {
+    words: i64,
+    active_days: i64,
+    /// Days with dictation after the last "Not now".
+    active_days_since_dismissal: i64,
 }
 
-fn prompt_due(state: &State, dictations: i64, now: DateTime<Utc>) -> bool {
-    if state.sent_count > 0 || state.prompt_dismissed {
-        return false;
+fn usage(connection: &Database, last_dismissed_at: Option<DateTime<Utc>>) -> Result<Usage> {
+    let (words, active_days): (Option<i64>, i64) = connection.query_row(
+        "SELECT SUM(words), COUNT(*) FROM dictation_stats WHERE dictations > 0",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let active_days_since_dismissal = match last_dismissed_at {
+        // Days are stored as local dates; count only the ones after the day of the "Not now".
+        Some(at) => connection.query_row(
+            "SELECT COUNT(*) FROM dictation_stats WHERE dictations > 0 AND day > ?1",
+            params![at.with_timezone(&chrono::Local).date_naive().format("%Y-%m-%d").to_string()],
+            |row| row.get(0),
+        )?,
+        None => active_days,
+    };
+    Ok(Usage { words: words.unwrap_or(0), active_days, active_days_since_dismissal })
+}
+
+/// Which ask is due now: 1, 2, or 0 for none.
+fn prompt_round(state: &State, usage: Usage, now: DateTime<Utc>) -> i64 {
+    if state.sent_count > 0 || state.dismiss_count >= MAX_ASKS {
+        return 0;
     }
-    let days = DateTime::parse_from_rfc3339(&state.first_seen_at)
-        .map(|first| (now - first.with_timezone(&Utc)).num_days())
-        .unwrap_or(0);
-    dictations >= PROMPT_AFTER_DICTATIONS
-        || (days >= PROMPT_AFTER_DAYS && dictations >= PROMPT_MIN_DICTATIONS)
+    if state.dismiss_count == 0 {
+        let regular = usage.active_days >= FIRST_ASK_ACTIVE_DAYS && usage.words >= FIRST_ASK_WORDS;
+        return if regular { 1 } else { 0 };
+    }
+    let waited = state
+        .last_dismissed_at
+        .is_some_and(|at| (now - at).num_days() >= SECOND_ASK_AFTER_DAYS);
+    if waited && usage.active_days_since_dismissal >= SECOND_ASK_ACTIVE_DAYS { 2 } else { 0 }
 }
 
 pub fn status(db_path: &Path) -> Result<FeedbackStatus> {
     let connection = open_connection_by_path(db_path)?;
     let state = load(&connection)?;
-    let dictations = total_dictations(&connection)?;
+    let usage = usage(&connection, state.last_dismissed_at)?;
+    let round = prompt_round(&state, usage, Utc::now());
     Ok(FeedbackStatus {
         sent_count: state.sent_count,
-        prompt_due: prompt_due(&state, dictations, Utc::now()),
+        prompt_due: round > 0,
+        prompt_round: round,
+        dictated_words: usage.words,
+        active_days: usage.active_days,
         insider: state.sent_count > 0,
         insider_updates: state.sent_count > 0 && state.insider_updates,
     })
@@ -134,12 +187,16 @@ pub fn insider_updates(db_path: &Path) -> bool {
     status(db_path).is_ok_and(|status| status.insider_updates)
 }
 
-/// "Not now" on the one-time card: it isn't shown again. The Send feedback buttons stay.
+/// "Not now" on the card: it goes away. After the first, it may come back once, a month later, if Murmela is
+/// still in daily use; after the second, never. The Send feedback buttons stay.
 pub fn dismiss_prompt(db_path: &Path) -> Result<FeedbackStatus> {
+    // Only an ask that is showing can be dismissed, so a double click doesn't use up both.
+    if !status(db_path)?.prompt_due {
+        return status(db_path);
+    }
     let connection = open_connection_by_path(db_path)?;
-    load(&connection)?;
     connection.execute(
-        "UPDATE feedback_state SET prompt_dismissed_at = COALESCE(prompt_dismissed_at, ?1) WHERE id = 1",
+        "UPDATE feedback_state SET prompt_dismiss_count = prompt_dismiss_count + 1, prompt_dismissed_at = ?1 WHERE id = 1",
         params![Utc::now().to_rfc3339()],
     )?;
     status(db_path)
@@ -264,24 +321,97 @@ mod tests {
         FeedbackDraft { message: message.into(), email: None, credit_name: None, diagnostics: None }
     }
 
-    fn state(sent: i64, dismissed: bool, days_ago: i64) -> State {
+    fn state(sent: i64, dismissed: i64, dismissed_days_ago: i64) -> State {
         State {
-            first_seen_at: (Utc::now() - chrono::Duration::days(days_ago)).to_rfc3339(),
             sent_count: sent,
-            prompt_dismissed: dismissed,
+            dismiss_count: dismissed,
+            last_dismissed_at: (dismissed > 0).then(|| Utc::now() - chrono::Duration::days(dismissed_days_ago)),
             insider_updates: false,
         }
     }
 
+    fn used(words: i64, active_days: i64, since_dismissal: i64) -> Usage {
+        Usage { words, active_days, active_days_since_dismissal: since_dismissal }
+    }
+
     #[test]
-    fn the_card_asks_once_after_real_use() {
+    fn the_first_ask_waits_for_regular_use() {
         let now = Utc::now();
-        assert!(!prompt_due(&state(0, false, 0), 5, now));
-        assert!(prompt_due(&state(0, false, 0), 20, now));
-        assert!(prompt_due(&state(0, false, 8), 3, now));
-        assert!(!prompt_due(&state(0, false, 8), 2, now), "a week of not using it isn't real use");
-        assert!(!prompt_due(&state(0, true, 30), 100, now), "Not now hides it for good");
-        assert!(!prompt_due(&state(1, false, 30), 100, now), "nothing to ask after feedback was sent");
+        assert_eq!(prompt_round(&state(0, 0, 0), used(1_500, 9, 9), now), 0, "a few words on many days is still trying it");
+        assert_eq!(prompt_round(&state(0, 0, 0), used(6_000, 3, 3), now), 0, "a lot in two or three days isn't a habit yet");
+        assert_eq!(prompt_round(&state(0, 0, 0), used(2_000, 5, 5), now), 1);
+        assert_eq!(prompt_round(&state(1, 0, 0), used(9_000, 30, 30), now), 0, "nothing to ask after feedback was sent");
+    }
+
+    #[test]
+    fn the_second_ask_comes_a_month_later_and_is_the_last() {
+        let now = Utc::now();
+        assert_eq!(prompt_round(&state(0, 1, 10), used(9_000, 20, 10), now), 0, "too soon after Not now");
+        assert_eq!(prompt_round(&state(0, 1, 40), used(9_000, 20, 4), now), 0, "no longer used most days");
+        assert_eq!(prompt_round(&state(0, 1, 40), used(9_000, 20, 8), now), 2);
+        assert_eq!(prompt_round(&state(0, 2, 400), used(90_000, 200, 200), now), 0, "never a third time");
+        assert_eq!(prompt_round(&state(1, 1, 40), used(9_000, 20, 8), now), 0, "nothing to ask after feedback was sent");
+    }
+
+    fn add_days(db: &Path, days: &[(&str, i64)]) {
+        let connection = open_connection_by_path(db).unwrap();
+        for (day, words) in days {
+            connection
+                .execute(
+                    "INSERT INTO dictation_stats (day, words, dictations, duration_ms) VALUES (?1, ?2, 3, 60000)",
+                    params![day, words],
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn not_now_counts_once_per_ask_and_ends_after_two() {
+        let db = temp_db();
+        add_days(&db, &[("2026-01-01", 500), ("2026-01-02", 500), ("2026-01-03", 500), ("2026-01-04", 500), ("2026-01-05", 500)]);
+        let status = status(&db).unwrap();
+        assert_eq!((status.prompt_round, status.dictated_words, status.active_days), (1, 2_500, 5));
+        assert!(!dismiss_prompt(&db).unwrap().prompt_due);
+        dismiss_prompt(&db).unwrap();
+        let connection = open_connection_by_path(&db).unwrap();
+        let count: i64 = connection
+            .query_row("SELECT prompt_dismiss_count FROM feedback_state", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "a second click while nothing is showing doesn't use up the last ask");
+        // A month later, after more days of use, it asks the last time.
+        connection
+            .execute(
+                "UPDATE feedback_state SET prompt_dismissed_at = ?1",
+                params![(Utc::now() - chrono::Duration::days(31)).to_rfc3339()],
+            )
+            .unwrap();
+        let today = chrono::Local::now().date_naive();
+        let later: Vec<String> =
+            (0..8).map(|offset| (today - chrono::Duration::days(offset)).format("%Y-%m-%d").to_string()).collect();
+        add_days(&db, &later.iter().map(|day| (day.as_str(), 100)).collect::<Vec<_>>());
+        assert_eq!(super::status(&db).unwrap().prompt_round, 2);
+        assert!(!dismiss_prompt(&db).unwrap().prompt_due);
+        assert!(!super::status(&db).unwrap().prompt_due);
+    }
+
+    #[test]
+    fn an_old_not_now_uses_up_the_first_ask() {
+        let path = std::env::temp_dir().join(format!("murmela-feedback-{}.sqlite", uuid::Uuid::new_v4()));
+        crate::storage::initialize_database(&path).unwrap();
+        let connection = open_connection_by_path(&path).unwrap();
+        connection
+            .execute_batch(
+                "DROP TABLE IF EXISTS feedback_state;
+                 CREATE TABLE feedback_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1), first_seen_at TEXT NOT NULL,
+                    sent_count INTEGER NOT NULL DEFAULT 0, last_sent_at TEXT, prompt_dismissed_at TEXT,
+                    insider_updates INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO feedback_state (id, first_seen_at, prompt_dismissed_at)
+                    VALUES (1, '2026-11-01T00:00:00Z', '2026-11-20T00:00:00Z');",
+            )
+            .unwrap();
+        let state = load(&connection).unwrap();
+        assert_eq!(state.dismiss_count, 1);
     }
 
     #[test]

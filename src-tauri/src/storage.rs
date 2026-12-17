@@ -1359,6 +1359,7 @@ fn default_model_for(models: &[InstalledModel], context: ModelUseContext) -> Opt
         ModelUseContext::FileTranscription => (
             &[
                 crate::model_metadata::VIBEVOICE_MODEL_NAME,
+                crate::model_metadata::VIBEVOICE_8BIT_MODEL_NAME,
                 crate::qwen_asr::QWEN_GGUF_MODEL_NAME,
                 crate::qwen_asr::QWEN_MODEL_NAME,
                 crate::model_metadata::MOSS_GGUF_MODEL_NAME,
@@ -1533,7 +1534,7 @@ fn parse_model_profile(value: String) -> rusqlite::Result<ModelProfile> {
     match value.as_str() {
         "fast" => Ok(ModelProfile::Fast),
         "balanced" => Ok(ModelProfile::Balanced),
-        "accurate" | "1.7B BF16" | "0.9B F16" | "8-bit MLX" => Ok(ModelProfile::Accurate),
+        "accurate" | "1.7B BF16" | "0.9B F16" | "8-bit MLX" | "6-bit MLX" => Ok(ModelProfile::Accurate),
         _ => Err(rusqlite::Error::InvalidQuery),
     }
 }
@@ -1985,7 +1986,7 @@ mod tests {
 
     #[test]
     fn native_model_variants_map_to_accurate_profile() {
-        for variant in ["1.7B BF16", "0.9B F16", "8-bit MLX"] {
+        for variant in ["1.7B BF16", "0.9B F16", "8-bit MLX", "6-bit MLX"] {
             assert_eq!(
                 parse_model_profile(variant.to_string()).expect("known native model variant"),
                 ModelProfile::Accurate,

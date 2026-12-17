@@ -26,7 +26,7 @@ const executableName = "murmela-vibevoice-worker";
 const bundledExecutable = join(bundle, executableName, executableName);
 const stampPath = join(bundle, ".murmela-build");
 
-// mlx-community/VibeVoice-ASR-8bit ships no tokenizer; mlx-audio uses the
+// mlx-community/VibeVoice-ASR-6bit (like the 8-bit build) ships no tokenizer; mlx-audio uses the
 // Qwen2.5-7B one. Bundle it so transcription never needs the network. Files are
 // verified by their Git blob ids (content hashes) from the Hugging Face repo.
 const TOKENIZER_REPOSITORY = "https://huggingface.co/Qwen/Qwen2.5-7B/resolve/main";

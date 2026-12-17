@@ -60,6 +60,23 @@ describe("LicenseCard", () => {
     expect(screen.getByText("Updates until October 14, 2099")).toBeTruthy();
   });
 
+  it("shows a practice key with its seats, and removes an offline key without talk of slots", async () => {
+    apiMocks.getLicenseStatus.mockResolvedValue({
+      ...pro,
+      licensedTo: "Praxis Müller & Partner",
+      seats: 5,
+      offline: true,
+    } satisfies LicenseStatus);
+    render(<LicenseCard />);
+    expect(await screen.findByText("Licensed to Praxis Müller & Partner · 5 Macs")).toBeTruthy();
+    expect(screen.getByText(/works on every Mac you use/)).toBeTruthy();
+    expect(screen.queryByText(/This needs the internet/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove from this Mac" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(apiMocks.deactivateLicense).toHaveBeenCalled());
+  });
+
   it("shows Lifetime keys with updates for life and no renewal form", async () => {
     apiMocks.getLicenseStatus.mockResolvedValue(lifetime);
     render(<LicenseCard />);

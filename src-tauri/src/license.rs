@@ -1,4 +1,4 @@
-//! Murmela license keys, sold through Lemon Squeezy, in two kinds:
+//! Murmela license keys, in these kinds:
 //!
 //! - **Pro** unlocks the Pro features with one year of updates. Pro keeps working
 //!   forever in every Murmela released before that year ended. A newer release runs as
@@ -13,13 +13,17 @@
 //! month to whatever this Mac has (more updates on Pro, Pro on Free, a longer trial), and
 //! each one counts once per Mac. Lifetime doesn't need them; they're meant to be given away.
 //!
-//! A key is activated once against the Lemon Squeezy License API, which needs no API
-//! secret. After that the activation lives only in the local database and is never
-//! re-checked, so Pro keeps working offline and without our servers. Whether a key
-//! covers this version compares two dates that need no network: the day this build was
-//! released (built in, see build.rs) and the last day of the key's update year. The only
-//! other request is the optional "Deactivate this Mac", which frees one of the key's
-//! slots. Both are logged in Settings → Network activity, without the key.
+//! Keys come in two makes. Our own ("MURMELA-…", license_key.rs) are signed on murmela.com
+//! and checked here against a built-in public key: adding one sends nothing anywhere, and
+//! removing one is local. Keys sold through Lemon Squeezy (until it closes on 31 March
+//! 2027) are activated once against its License API, which needs no API secret; their
+//! "Deactivate this Mac" frees one of the key's slots there. Both requests are logged in
+//! Settings → Network activity, without the key.
+//!
+//! Either way the activation then lives only in the local database and is never re-checked,
+//! so Pro keeps working offline and without our servers. Whether a key covers this version
+//! compares two dates that need no network: the day this build was released (built in, see
+//! build.rs) and the last day of the key's update year.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -30,6 +34,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::license_key;
 use crate::network_activity::{self, Destination, Outcome};
 use crate::storage::open_connection_by_path;
 
@@ -154,6 +159,10 @@ pub struct LicenseStatus {
     pub key_hint: Option<String>,
     pub licensed_to: Option<String>,
     pub activated_at: Option<String>,
+    /// The key was checked on this Mac (one of our own): removing it is local and frees no slot.
+    pub offline: bool,
+    /// Macs a practice licence covers; None for a single-user key.
+    pub seats: Option<u32>,
 }
 
 impl LicenseStatus {
@@ -167,6 +176,8 @@ impl LicenseStatus {
             key_hint: None,
             licensed_to: None,
             activated_at: None,
+            offline: false,
+            seats: None,
         }
     }
 }
@@ -187,6 +198,8 @@ struct Activation {
     tier: Tier,
     updates_until: Option<NaiveDate>,
     pro_until: Option<NaiveDate>,
+    /// Macs the licence covers, from one of our own keys.
+    seats: Option<u32>,
 }
 
 impl Activation {
@@ -219,6 +232,8 @@ impl Activation {
                 .filter(|name| !name.trim().is_empty())
                 .or_else(|| self.customer_email.clone()),
             activated_at: Some(self.activated_at.clone()),
+            offline: self.instance_id == OFFLINE_INSTANCE,
+            seats: self.seats.filter(|seats| *seats > 1),
         }
     }
 }
@@ -242,6 +257,7 @@ pub fn ensure_schema(connection: &Connection) -> Result<()> {
         ("tier", "TEXT"),
         ("updates_until", "TEXT"),
         ("pro_until", "TEXT"),
+        ("seats", "INTEGER"),
     ] {
         let exists: bool = connection.query_row(
             "SELECT COUNT(*) > 0 FROM pragma_table_info('license_activation') WHERE name = ?1",
@@ -276,7 +292,7 @@ fn load(db_path: &Path) -> Result<Option<Activation>> {
     Ok(open(db_path)?
         .query_row(
             "SELECT license_key, instance_id, customer_name, customer_email, activated_at, tier, updates_until,
-                    pro_until
+                    pro_until, seats
              FROM license_activation WHERE id = 1",
             [],
             |row| {
@@ -295,6 +311,7 @@ fn load(db_path: &Path) -> Result<Option<Activation>> {
                     tier: Tier::from_column(tier.as_deref()),
                     updates_until: parse(updates_until),
                     pro_until: parse(pro_until),
+                    seats: row.get::<_, Option<i64>>(8)?.and_then(|seats| u32::try_from(seats).ok()),
                 })
             },
         )
@@ -380,12 +397,9 @@ fn parse_day(rfc3339: Option<&str>) -> Option<NaiveDate> {
         .map(|day| day.with_timezone(&Utc).date_naive())
 }
 
-fn pro_updates_until(purchased: Option<&str>, today: NaiveDate) -> NaiveDate {
-    let purchased = purchased
-        .and_then(|day| DateTime::parse_from_rfc3339(day).ok())
-        .map(|day| day.with_timezone(&Utc).date_naive())
-        .unwrap_or(today);
+fn pro_updates_until(purchased: Option<NaiveDate>, today: NaiveDate) -> NaiveDate {
     purchased
+        .unwrap_or(today)
         .checked_add_months(Months::new(PRO_UPDATE_MONTHS))
         .unwrap_or(NaiveDate::MAX)
 }
@@ -400,7 +414,8 @@ pub fn key_from_link(link: &str) -> Option<String> {
         .query_pairs()
         .find(|(name, _)| name == "key")
         .map(|(_, value)| value.trim().to_string())?;
-    let plausible = (8..=100).contains(&key.len())
+    // Lemon Squeezy keys are 36 characters; our own are 132, more if pasted with dashes.
+    let plausible = (8..=200).contains(&key.len())
         && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
     plausible.then_some(key)
 }
@@ -433,38 +448,66 @@ fn activate_with(api: &dyn LicenseApi, db_path: &Path, license_key: &str) -> Res
     activate_for(api, db_path, license_key, release_date(), Utc::now())
 }
 
-/// Activates `license_key` on this Mac. A Pro key already here can be replaced by a newer
-/// Pro key (renewal) or a Lifetime key (upgrade) without deactivating it first; its slot
-/// is freed afterwards when possible.
-fn activate_for(
-    api: &dyn LicenseApi,
-    db_path: &Path,
-    license_key: &str,
-    release: NaiveDate,
-    now: DateTime<Utc>,
-) -> Result<LicenseStatus> {
-    let license_key = license_key.trim();
-    if license_key.is_empty() {
-        bail!("Paste the license key from your receipt email.");
-    }
-    let previous = load(db_path)?;
-    if let Some(existing) = &previous {
-        if existing.license_key.eq_ignore_ascii_case(license_key) {
-            return Ok(existing.status(release, now.date_naive()));
-        }
-        if existing.tier == Tier::Lifetime {
-            bail!("This Mac already has Murmela Lifetime, which includes everything. To use a different key, deactivate it first. A trial or reward key can go to a friend instead.");
-        }
-    }
-    if key_used(db_path, license_key)? {
-        bail!("This key has already been added on this Mac.");
-    }
+/// `instance_id` of a key checked offline: there's no slot on any server to free.
+const OFFLINE_INSTANCE: &str = "offline";
 
-    let instance_name = format!("Mac {}", &Uuid::new_v4().simple().to_string()[..6]);
+/// What a key turned out to be, from the signature or from Lemon Squeezy.
+struct Resolved {
+    kind: KeyKind,
+    instance_id: String,
+    /// The buyer's name (Lemon Squeezy), or the practice's name in a practice key: "Licensed to".
+    customer_name: Option<String>,
+    customer_email: Option<String>,
+    /// Macs a key of our own covers.
+    seats: Option<u32>,
+    /// Purchase day, where a Pro key's update year starts.
+    purchased: Option<NaiveDate>,
+    /// Last day of a trial key.
+    expires: Option<NaiveDate>,
+    /// Lemon Squeezy product and variant, kept in the database for support.
+    ids: (Option<u64>, Option<u64>),
+    /// The key took a Lemon Squeezy slot that a refusal must free.
+    lemon: bool,
+}
+
+/// One of our own keys: checked against the built-in public key, with no network at all.
+fn resolve_signed(license_key: &str) -> Result<Resolved> {
+    let key = license_key::read(license_key).map_err(|error| match error {
+        license_key::KeyError::Invalid => anyhow!(
+            "This key isn't valid. Copy the whole key from your Murmela email (it starts with MURMELA-) and try again."
+        ),
+        license_key::KeyError::TooNew => {
+            anyhow!("This key needs a newer version of Murmela. Update Murmela, then add the key again.")
+        }
+        license_key::KeyError::Revoked => anyhow!(
+            "This key no longer works, for example after a refund. If that's a mistake, write to {SUPPORT_EMAIL}."
+        ),
+    })?;
+    let kind = match key.kind {
+        license_key::SignedKind::Pro => KeyKind::Paid(Tier::Pro),
+        license_key::SignedKind::Lifetime => KeyKind::Paid(Tier::Lifetime),
+        license_key::SignedKind::Trial => KeyKind::Trial,
+        license_key::SignedKind::Reward => KeyKind::Reward(key.months),
+    };
+    Ok(Resolved {
+        kind,
+        instance_id: OFFLINE_INSTANCE.to_string(),
+        customer_name: key.org,
+        customer_email: None,
+        seats: Some(key.seats),
+        purchased: Some(key.issued),
+        expires: (key.kind == license_key::SignedKind::Trial).then(|| add_months(key.issued, key.months)),
+        ids: (None, None),
+        lemon: false,
+    })
+}
+
+/// A key bought through Lemon Squeezy (until 31 March 2027): activated once against its License API.
+fn resolve_lemon(api: &dyn LicenseApi, license_key: &str, instance_name: &str) -> Result<Resolved> {
     let (code, body) = api
         .post(
             "activate",
-            &[("license_key", license_key), ("instance_name", &instance_name)],
+            &[("license_key", license_key), ("instance_name", instance_name)],
         )
         .map_err(|_| {
             anyhow!("Couldn't reach the license server. Activation needs the internet once; after that Murmela Pro works offline.")
@@ -484,36 +527,95 @@ fn activate_for(
     let kind = (meta.store_id == Some(STORE_ID))
         .then(|| KeyKind::for_product(meta.product_id, meta.variant_id))
         .flatten();
-    // Frees the slot this activation just took, before refusing the key.
-    let free_new_slot = || {
+    let Some(kind) = kind else {
         let _ = api.post(
             "deactivate",
             &[("license_key", license_key), ("instance_id", &instance_id)],
         );
-    };
-    let Some(kind) = kind else {
-        free_new_slot();
         bail!("This license key isn't for Murmela Pro. Use the key from your Murmela receipt.");
     };
+    let key = response.license_key.as_ref();
+    Ok(Resolved {
+        kind,
+        instance_id,
+        customer_name: meta.customer_name,
+        customer_email: meta.customer_email,
+        seats: None,
+        purchased: parse_day(key.and_then(|key| key.created_at.as_deref())),
+        expires: parse_day(key.and_then(|key| key.expires_at.as_deref())),
+        ids: (meta.product_id, meta.variant_id),
+        lemon: true,
+    })
+}
+
+/// Activates `license_key` on this Mac. A Pro key already here can be replaced by a newer
+/// Pro key (renewal) or a Lifetime key (upgrade) without deactivating it first; its slot
+/// is freed afterwards when possible.
+fn activate_for(
+    api: &dyn LicenseApi,
+    db_path: &Path,
+    license_key: &str,
+    release: NaiveDate,
+    now: DateTime<Utc>,
+) -> Result<LicenseStatus> {
+    let license_key = license_key.trim();
+    if license_key.is_empty() {
+        bail!("Paste the license key from your Murmela email.");
+    }
+    // Our own keys are stored in one spelling, so a key pasted twice is recognised however it was typed.
+    let canonical = license_key::canonical(license_key);
+    let license_key = canonical.as_deref().unwrap_or(license_key);
+    let previous = load(db_path)?;
+    if let Some(existing) = &previous {
+        if existing.license_key.eq_ignore_ascii_case(license_key) {
+            return Ok(existing.status(release, now.date_naive()));
+        }
+        if existing.tier == Tier::Lifetime {
+            bail!("This Mac already has Murmela Lifetime, which includes everything. To use a different key, deactivate it first. A trial or reward key can go to a friend instead.");
+        }
+    }
+    if key_used(db_path, license_key)? {
+        bail!("This key has already been added on this Mac.");
+    }
+
+    let instance_name = format!("Mac {}", &Uuid::new_v4().simple().to_string()[..6]);
+    let resolved = if license_key::looks_signed(license_key) {
+        resolve_signed(license_key)?
+    } else {
+        resolve_lemon(api, license_key, &instance_name)?
+    };
+    let Resolved { kind, instance_id, customer_name, customer_email, purchased, expires, ids, lemon, seats } = resolved;
+    // Frees the Lemon Squeezy slot this activation just took, before refusing the key. Our own keys take none.
+    let free_new_slot = || {
+        if lemon {
+            let _ = api.post(
+                "deactivate",
+                &[("license_key", license_key), ("instance_id", &instance_id)],
+            );
+        }
+    };
     let today = now.date_naive();
+    if let Some(expired) = expires.filter(|day| *day < today) {
+        free_new_slot();
+        bail!("This trial key ran out on {expired}. Get Pro or Lifetime to keep the Pro features.");
+    }
     let new_row = |tier: Tier, updates_until: Option<NaiveDate>, pro_until: Option<NaiveDate>| Activation {
         license_key: license_key.to_string(),
         instance_id: instance_id.clone(),
-        customer_name: meta.customer_name.clone(),
-        customer_email: meta.customer_email.clone(),
+        customer_name: customer_name.clone(),
+        customer_email: customer_email.clone(),
         activated_at: now.to_rfc3339(),
         tier,
         updates_until,
         pro_until,
+        seats,
     };
-    let ids = (meta.product_id, meta.variant_id);
 
     match kind {
         KeyKind::Paid(tier) => {
             let updates_until = match tier {
                 Tier::Lifetime | Tier::Trial => None,
                 Tier::Pro => {
-                    let purchased = response.license_key.as_ref().and_then(|key| key.created_at.as_deref());
                     let until = pro_updates_until(purchased, today);
                     // A renewal bought early never shortens the year already paid for (or added by rewards),
                     // and buying Pro during a trial never ends Pro before the trial would have.
@@ -543,7 +645,6 @@ fn activate_for(
                 free_new_slot();
                 bail!("This Mac has already had a Pro trial. Get Pro or Lifetime to keep the Pro features.");
             }
-            let expires = parse_day(response.license_key.as_ref().and_then(|key| key.expires_at.as_deref()));
             let until = expires.unwrap_or_else(|| add_months(today, TRIAL_MONTHS));
             mark_used(db_path, license_key, "trial", 0, now)?;
             match previous {
@@ -610,8 +711,8 @@ fn save(db_path: &Path, activation: &Activation, instance_name: &str, ids: (Opti
     open(db_path)?.execute(
         "INSERT OR REPLACE INTO license_activation
             (id, license_key, instance_id, instance_name, customer_name, customer_email, product_id,
-             activated_at, variant_id, tier, updates_until, pro_until)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             activated_at, variant_id, tier, updates_until, pro_until, seats)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             activation.license_key,
             activation.instance_id,
@@ -624,6 +725,7 @@ fn save(db_path: &Path, activation: &Activation, instance_name: &str, ids: (Opti
             activation.tier.as_str(),
             activation.updates_until.map(|until| until.to_string()),
             activation.pro_until.map(|until| until.to_string()),
+            activation.seats.map(i64::from),
         ],
     )?;
     Ok(())
@@ -641,7 +743,7 @@ fn set_until(db_path: &Path, column: &str, until: NaiveDate) -> Result<()> {
 
 /// Best effort: frees the slot of a key that was just replaced. It stays taken if this fails.
 fn free_previous(api: &dyn LicenseApi, previous: Option<&Activation>) {
-    if let Some(old) = previous {
+    if let Some(old) = previous.filter(|old| old.instance_id != OFFLINE_INSTANCE) {
         let _ = api.post(
             "deactivate",
             &[
@@ -682,6 +784,11 @@ fn deactivate_with(api: &dyn LicenseApi, db_path: &Path) -> Result<LicenseStatus
     let Some(activation) = load(db_path)? else {
         return Ok(LicenseStatus::free(release_date()));
     };
+    // Our own keys hold no slot anywhere: removing one is local only, and it can be added again.
+    if activation.instance_id == OFFLINE_INSTANCE {
+        open(db_path)?.execute("DELETE FROM license_activation WHERE id = 1", [])?;
+        return Ok(LicenseStatus::free(release_date()));
+    }
     let (code, body) = api
         .post(
             "deactivate",
@@ -1340,5 +1447,97 @@ mod tests {
     #[test]
     fn form_values_are_url_encoded() {
         assert_eq!(form_encode(&[("a b", "x&y=z/ü")]), "a+b=x%26y%3Dz%2F%C3%BC");
+    }
+
+    // ---- Our own keys (license_key.rs): no network, ever. FakeApi with no answers panics on any call. ----
+
+    use crate::license_key::tests::{LIFETIME, PRACTICE_5, PRO, REWARD_1, REWARD_12, TRIAL_3};
+
+    fn offline() -> FakeApi {
+        FakeApi::new(vec![])
+    }
+
+    #[test]
+    fn signed_pro_key_activates_offline_with_its_update_year() {
+        let db = temp_db();
+        let status = activate_for(&offline(), &db, PRO, day("2026-12-01"), at("2026-12-07T10:00:00Z")).unwrap();
+        assert!(status.pro);
+        assert_eq!(status.tier, Some(Tier::Pro));
+        // The year counts from the day in the key, not the day it was added.
+        assert_eq!(status.updates_until.as_deref(), Some("2027-12-06"));
+        assert_eq!(status.licensed_to, None);
+        assert!(is_pro_at(&db, day("2027-12-06"), day("2030-01-01")));
+        assert!(!is_pro_at(&db, day("2027-12-07"), day("2030-01-01")));
+        // Pasted again in another spelling: recognised, still no network.
+        let messy = PRO.to_lowercase().replacen("murmela-", "murmela - ", 1);
+        assert!(activate_for(&offline(), &db, &messy, day("2026-12-01"), at("2026-12-08T10:00:00Z")).unwrap().pro);
+    }
+
+    #[test]
+    fn signed_lifetime_key_is_removed_locally_and_can_come_back() {
+        let db = temp_db();
+        assert!(activate_for(&offline(), &db, LIFETIME, day("2030-01-01"), at("2026-12-07T10:00:00Z")).unwrap().pro);
+        assert!(!deactivate_with(&offline(), &db).unwrap().pro);
+        assert!(!is_pro_at(&db, day("2026-12-01"), day("2026-12-07")));
+        assert!(activate_for(&offline(), &db, LIFETIME, day("2030-01-01"), at("2026-12-08T10:00:00Z")).unwrap().pro);
+    }
+
+    #[test]
+    fn signed_trial_runs_from_its_claim_day_once_per_mac() {
+        let db = temp_db();
+        let status = activate_for(&offline(), &db, TRIAL_3, day("2026-12-01"), at("2026-12-10T10:00:00Z")).unwrap();
+        assert_eq!(status.tier, Some(Tier::Trial));
+        assert_eq!(status.pro_until.as_deref(), Some("2027-03-06"));
+        assert!(!is_pro_at(&db, day("2026-12-01"), day("2027-03-07")));
+
+        // A trial key that has run out is refused before it counts as this Mac's trial.
+        let late = temp_db();
+        let error = activate_for(&offline(), &late, TRIAL_3, day("2026-12-01"), at("2027-03-07T10:00:00Z")).unwrap_err();
+        assert!(error.to_string().contains("ran out on 2027-03-06"), "{error}");
+        assert!(!trial_used_before(&late).unwrap());
+    }
+
+    #[test]
+    fn signed_rewards_add_their_months_once() {
+        let db = temp_db();
+        let status = activate_for(&offline(), &db, REWARD_1, day("2026-12-01"), at("2026-12-10T10:00:00Z")).unwrap();
+        assert_eq!((status.tier, status.pro_until.as_deref()), (Some(Tier::Trial), Some("2027-01-10")));
+        // Added again while it's this Mac's key: nothing more.
+        let again = activate_for(&offline(), &db, REWARD_1, day("2026-12-01"), at("2026-12-11T10:00:00Z")).unwrap();
+        assert_eq!(again.pro_until.as_deref(), Some("2027-01-10"));
+        // A year on a month of trial: Pro, with the rest of the month on top.
+        let status = activate_for(&offline(), &db, REWARD_12, day("2026-12-01"), at("2026-12-11T10:00:00Z")).unwrap();
+        assert_eq!((status.tier, status.updates_until.as_deref()), (Some(Tier::Pro), Some("2028-01-10")));
+        // Once it's been replaced, the month counts as used.
+        let error = activate_for(&offline(), &db, REWARD_1, day("2026-12-01"), at("2026-12-12T10:00:00Z")).unwrap_err();
+        assert!(error.to_string().contains("already been added"), "{error}");
+    }
+
+    #[test]
+    fn signed_key_typos_are_refused_without_network() {
+        let db = temp_db();
+        let typo = format!("{}X", &PRO[..PRO.len() - 1]);
+        let error = activate_for(&offline(), &db, &typo, day("2026-12-01"), at("2026-12-07T10:00:00Z")).unwrap_err();
+        assert!(error.to_string().contains("isn't valid"), "{error}");
+        assert!(load(&db).unwrap().is_none());
+    }
+
+    #[test]
+    fn practice_keys_show_their_practice_and_seats() {
+        let db = temp_db();
+        let status = activate_for(&offline(), &db, PRACTICE_5, day("2026-12-01"), at("2026-12-07T10:00:00Z")).unwrap();
+        assert_eq!((status.tier, status.seats), (Some(Tier::Pro), Some(5)));
+        assert_eq!(status.licensed_to.as_deref(), Some("Praxis Müller & Partner"));
+        // Read back from the database, as after a restart.
+        let again = status_at(&db, day("2026-12-01"), day("2026-12-08")).unwrap();
+        assert_eq!((again.seats, again.licensed_to.as_deref()), (Some(5), Some("Praxis Müller & Partner")));
+        // A single-user key shows neither.
+        let single = activate_for(&offline(), &temp_db(), PRO, day("2026-12-01"), at("2026-12-07T10:00:00Z")).unwrap();
+        assert_eq!((single.seats, single.licensed_to), (None, None));
+    }
+
+    #[test]
+    fn activation_links_carry_signed_keys() {
+        assert_eq!(key_from_link(&format!("murmela://activate?key={PRO}")).as_deref(), Some(PRO));
     }
 }

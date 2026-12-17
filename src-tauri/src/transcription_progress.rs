@@ -64,7 +64,7 @@ const WORKER_START_SECONDS: f32 = 1.0;
 /// whisper.cpp and Qwen3-ASR map their model files into memory (about
 /// 4.5 s for Qwen3-ASR's 4.4 GB).
 const MAPPED_LOAD_BYTES_PER_SECOND: f32 = 1.0e9;
-/// VibeVoice starts a Python runtime and loads its 9 GB model with MLX,
+/// VibeVoice starts a Python runtime and loads its 7.6 GB model with MLX,
 /// which maps the weights lazily (about 3 s).
 const PYTHON_START_SECONDS: f32 = 1.5;
 const MLX_LOAD_BYTES_PER_SECOND: f32 = 3.0e9;
@@ -99,7 +99,8 @@ fn default_speed(engine: &str) -> f32 {
         "qwen3_asr_c" => 2.5,
         // R4/D1: real-time factor 0.07 on the GPU, plus helper round trips.
         crate::qwen_asr::QWEN_GGUF_ENGINE => 12.0,
-        "vibevoice-mlx" => 1.7,
+        // 6-bit in bfloat16: a 10-minute meeting in 222 s on an M3 Pro (Dec 2026).
+        "vibevoice-mlx" => 2.7,
         // R4/D5: real-time factor 0.065–0.10 on the GPU (M3 Pro).
         crate::model_metadata::MOSS_GGUF_ENGINE => 10.0,
         _ => 2.0,

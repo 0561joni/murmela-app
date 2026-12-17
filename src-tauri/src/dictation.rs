@@ -1445,6 +1445,8 @@ impl QuickDictationController {
         } else {
             corrected
         };
+        // Spoken times and dates in digits ("at 9:30", "22. September").
+        let corrected = crate::spoken_numbers::digits_for_dictation(corrected);
         // Paragraphs in long dictations (plan E6).
         let corrected = if settings.paragraph_breaks {
             crate::text_cleanup::paragraphs_for(corrected, recording.duration_ms)
@@ -1977,6 +1979,7 @@ impl QuickDictationController {
             } else {
                 source
             };
+            let source = crate::spoken_numbers::digits_for_dictation(source);
             let source = if recovery.settings.paragraph_breaks {
                 crate::text_cleanup::paragraphs_for(source, recovery.recording.duration_ms)
             } else {

@@ -24,8 +24,9 @@ use crate::model_metadata::{
     capabilities_for_model, COHERE_ENGINE, COHERE_FILE, COHERE_MODEL_DIR, COHERE_MODEL_ID,
     COHERE_MODEL_NAME, COHERE_REVISION, COHERE_SIZE, MOSS_GGUF_ENGINE, MOSS_GGUF_MODEL_DIR, MOSS_GGUF_MODEL_ID,
     MOSS_GGUF_MODEL_NAME, MOSS_GGUF_REVISION, MOSS_GGUF_SIZE, MOSS_MODEL_DIR, MOSS_MODEL_ID,
-    MOSS_MODEL_NAME, MOSS_MODEL_REVISION, MOSS_MODEL_SIZE, VIBEVOICE_MODEL_DIR, VIBEVOICE_MODEL_ID, VIBEVOICE_MODEL_NAME,
-    VIBEVOICE_MODEL_REVISION, VIBEVOICE_MODEL_SIZE,
+    MOSS_MODEL_NAME, MOSS_MODEL_REVISION, MOSS_MODEL_SIZE, VIBEVOICE_8BIT_MODEL_DIR, VIBEVOICE_8BIT_MODEL_ID,
+    VIBEVOICE_8BIT_MODEL_NAME, VIBEVOICE_8BIT_MODEL_REVISION, VIBEVOICE_8BIT_MODEL_SIZE, VIBEVOICE_MODEL_DIR,
+    VIBEVOICE_MODEL_ID, VIBEVOICE_MODEL_NAME, VIBEVOICE_MODEL_REVISION, VIBEVOICE_MODEL_SIZE,
 };
 #[cfg(test)]
 use crate::qwen_asr::QWEN_REQUIRED_ARTIFACTS;
@@ -991,9 +992,9 @@ struct DownloadableModelSpec {
 impl DownloadableModelSpec {
 
     fn availability(&self) -> ModelAvailability {
-        if self.id == VIBEVOICE_MODEL_ID {
+        if crate::model_metadata::is_vibevoice(self.id) {
             return if crate::model_metadata::vibevoice_unavailable_reason().is_none()
-                && crate::native_asr::worker_available(VIBEVOICE_MODEL_ID)
+                && crate::native_asr::worker_available(self.id)
             {
                 ModelAvailability::Available
             } else {
@@ -1095,7 +1096,16 @@ const MOSS_ARTIFACTS: &[ModelArtifactSpec] = &[ModelArtifactSpec {
     sha256: "88a9518ccd9c7d04a3ebc2c49174f47cebe528096f949760942bc31f7ebe8046",
 }];
 
+/// mlx-community/VibeVoice-ASR-6bit; the hashes match Hugging Face's LFS records.
 const VIBEVOICE_ARTIFACTS: &[ModelArtifactSpec] = &[
+    ModelArtifactSpec { path: "config.json", size_bytes: 4_372, url: "https://huggingface.co/mlx-community/VibeVoice-ASR-6bit/resolve/c49a90a728418da9a315be05cfd526a2bbe77a5c/config.json?download=true", sha256: "778fd5436be1012dcc2fff0171d94fc0f8894f95e8c9c951c56abdf01b4f9313" },
+    ModelArtifactSpec { path: "model.safetensors.index.json", size_bytes: 130_385, url: "https://huggingface.co/mlx-community/VibeVoice-ASR-6bit/resolve/c49a90a728418da9a315be05cfd526a2bbe77a5c/model.safetensors.index.json?download=true", sha256: "256788ad8bfbddc90894b48cbb4c50d2171ffec3e523a8d255cede83a7c3776d" },
+    ModelArtifactSpec { path: "model-00001-of-00002.safetensors", size_bytes: 5_360_114_475, url: "https://huggingface.co/mlx-community/VibeVoice-ASR-6bit/resolve/c49a90a728418da9a315be05cfd526a2bbe77a5c/model-00001-of-00002.safetensors?download=true", sha256: "eb034800ed0b1d94469fa7445f0df429d9fc6e3cf6e511330b188b71cad4463a" },
+    ModelArtifactSpec { path: "model-00002-of-00002.safetensors", size_bytes: 2_257_554_265, url: "https://huggingface.co/mlx-community/VibeVoice-ASR-6bit/resolve/c49a90a728418da9a315be05cfd526a2bbe77a5c/model-00002-of-00002.safetensors?download=true", sha256: "f5890215e0574892fd36be7357645685657761cc540cdae32d1a48096d168a0f" },
+];
+
+/// The retired 8-bit build (mlx-community/VibeVoice-ASR-8bit).
+const VIBEVOICE_8BIT_ARTIFACTS: &[ModelArtifactSpec] = &[
     ModelArtifactSpec { path: "config.json", size_bytes: 4_372, url: "https://huggingface.co/mlx-community/VibeVoice-ASR-8bit/resolve/725c72e54d6ef875472c27fbc50fab470a960940/config.json?download=true", sha256: "f4418d57174253f52174c74d6dc3b53ae452d8234b2e007231bea53f2437f16a" },
     ModelArtifactSpec { path: "model.safetensors.index.json", size_bytes: 130_385, url: "https://huggingface.co/mlx-community/VibeVoice-ASR-8bit/resolve/725c72e54d6ef875472c27fbc50fab470a960940/model.safetensors.index.json?download=true", sha256: "8f282316181bcbd6bb4d7d57ce3e3c5601de35d9003b6bfe1da3a0a22a814a55" },
     ModelArtifactSpec { path: "model-00001-of-00002.safetensors", size_bytes: 5_331_193_271, url: "https://huggingface.co/mlx-community/VibeVoice-ASR-8bit/resolve/725c72e54d6ef875472c27fbc50fab470a960940/model-00001-of-00002.safetensors?download=true", sha256: "ce6e064d50295cb0100f33af8c69c9d2a3d647a8d375f764851e940180308650" },
@@ -1255,12 +1265,25 @@ fn downloadable_specs() -> Vec<DownloadableModelSpec> {
             engine: "vibevoice-mlx",
             model_name: VIBEVOICE_MODEL_NAME,
             description: "The most accurate engine for files: long recordings up to 60 minutes with speaker labels, timestamps, mixed languages and your vocabulary. Experimental: Microsoft publishes it for research and development.",
-            requirements: Some("Apple Silicon · macOS 14+ · at least 18 GB of memory (about 14 GB while transcribing) · file transcription only"),
+            requirements: Some("Apple Silicon · macOS 14+ · at least 18 GB of memory (about 11 GB while transcribing) · file transcription only"),
             size_bytes: VIBEVOICE_MODEL_SIZE,
             profile: ModelProfile::Accurate,
             layout: InstallLayout::Directory { directory_name: VIBEVOICE_MODEL_DIR },
             revision: Some(VIBEVOICE_MODEL_REVISION),
             artifacts: VIBEVOICE_ARTIFACTS,
+            capability: ModelCapability::Asr,
+        },
+        DownloadableModelSpec {
+            id: VIBEVOICE_8BIT_MODEL_ID,
+            engine: "vibevoice-mlx",
+            model_name: VIBEVOICE_8BIT_MODEL_NAME,
+            description: "The earlier VibeVoice download. The 6-bit build gives the same results faster with a smaller download.",
+            requirements: Some("Apple Silicon · macOS 14+ · at least 18 GB of memory (about 13 GB while transcribing) · file transcription only"),
+            size_bytes: VIBEVOICE_8BIT_MODEL_SIZE,
+            profile: ModelProfile::Accurate,
+            layout: InstallLayout::Directory { directory_name: VIBEVOICE_8BIT_MODEL_DIR },
+            revision: Some(VIBEVOICE_8BIT_MODEL_REVISION),
+            artifacts: VIBEVOICE_8BIT_ARTIFACTS,
             capability: ModelCapability::Asr,
         },
         DownloadableModelSpec {
@@ -1333,7 +1356,7 @@ fn model_license_url(id: &str) -> Option<&'static str> {
         crate::translation::MODEL_ID | crate::translation::COMPACT_MODEL_ID => {
             Some("https://ai.google.dev/gemma/terms")
         }
-        VIBEVOICE_MODEL_ID => Some("https://github.com/microsoft/VibeVoice/blob/main/LICENSE"),
+        VIBEVOICE_MODEL_ID | VIBEVOICE_8BIT_MODEL_ID => Some("https://github.com/microsoft/VibeVoice/blob/main/LICENSE"),
         QWEN_MODEL_ID | QWEN_GGUF_MODEL_ID | MOSS_MODEL_ID | MOSS_GGUF_MODEL_ID
         | COHERE_MODEL_ID | DIARIZATION_MODEL_ID => {
             Some("https://www.apache.org/licenses/LICENSE-2.0")
@@ -1347,11 +1370,14 @@ fn model_license_url(id: &str) -> Option<&'static str> {
 /// - the BF16 Qwen gives way to the GPU build wherever that runs (decision 5);
 ///   installed copies keep working;
 /// - the F16 MOSS gives way to MOSS on transcribe.cpp (R4/D5); installed
-///   copies can no longer run and are listed only so they can be deleted.
+///   copies can no longer run and are listed only so they can be deleted;
+/// - the 8-bit VibeVoice gives way to the 6-bit build (same accuracy, faster;
+///   internal measurements); installed copies keep working.
 fn superseded_by(spec: &DownloadableModelSpec, specs: &[DownloadableModelSpec]) -> Option<&'static str> {
     let replacement = match spec.id {
         QWEN_MODEL_ID => QWEN_GGUF_MODEL_ID,
         MOSS_MODEL_ID => MOSS_GGUF_MODEL_ID,
+        VIBEVOICE_8BIT_MODEL_ID => VIBEVOICE_MODEL_ID,
         _ => return None,
     };
     specs
@@ -1379,7 +1405,7 @@ pub fn list_downloadable_models(models_dir: Option<&Path>) -> Vec<DownloadableMo
             requirements: spec.requirements.map(ToString::to_string),
             availability_reason: match spec.availability() {
                 ModelAvailability::UnsupportedPlatform => Some(
-                    if spec.id == VIBEVOICE_MODEL_ID {
+                    if crate::model_metadata::is_vibevoice(spec.id) {
                         crate::model_metadata::vibevoice_unavailable_reason()
                             .unwrap_or("The bundled VibeVoice worker is missing from this build.")
                     } else if spec.id == MOSS_MODEL_ID {
@@ -1584,7 +1610,11 @@ pub fn discover_native_asr_models(models_dir: &Path) -> Vec<InstalledModel> {
         .filter(|spec| {
             matches!(
                 spec.id,
-                MOSS_MODEL_ID | MOSS_GGUF_MODEL_ID | VIBEVOICE_MODEL_ID | crate::live_pair::MODEL_ID
+                MOSS_MODEL_ID
+                    | MOSS_GGUF_MODEL_ID
+                    | VIBEVOICE_MODEL_ID
+                    | VIBEVOICE_8BIT_MODEL_ID
+                    | crate::live_pair::MODEL_ID
             )
         })
         .filter(|spec| spec.availability() == ModelAvailability::Available)
@@ -1600,6 +1630,8 @@ pub fn discover_native_asr_models(models_dir: &Path) -> Vec<InstalledModel> {
                 variant: if spec.id == crate::live_pair::MODEL_ID {
                     "CoreML · streaming + final pass"
                 } else if spec.id == VIBEVOICE_MODEL_ID {
+                    "6-bit MLX"
+                } else if spec.id == VIBEVOICE_8BIT_MODEL_ID {
                     "8-bit MLX"
                 } else {
                     "0.9B F16"
@@ -1862,6 +1894,48 @@ mod tests {
     }
 
     #[test]
+    fn the_8bit_vibevoice_is_retired_but_installed_copies_keep_running() {
+        let specs = downloadable_specs();
+        let six = specs.iter().find(|spec| spec.id == VIBEVOICE_MODEL_ID).expect("6-bit");
+        let eight = specs.iter().find(|spec| spec.id == VIBEVOICE_8BIT_MODEL_ID).expect("8-bit");
+        let directory = |spec: &DownloadableModelSpec| match spec.layout {
+            InstallLayout::Directory { directory_name } => directory_name,
+            InstallLayout::File { .. } => unreachable!(),
+        };
+        assert_eq!(six.engine, eight.engine);
+        assert_ne!(directory(six), directory(eight));
+        if six.availability() != ModelAvailability::Available {
+            // No worker or too little memory: neither is offered or replaced.
+            assert_eq!(superseded_by(eight, &specs), None);
+            return;
+        }
+        assert_eq!(superseded_by(eight, &specs), Some(VIBEVOICE_MODEL_ID));
+        assert_eq!(superseded_by(six, &specs), None);
+        let offered = list_downloadable_models(None);
+        assert!(offered.iter().any(|model| model.id == VIBEVOICE_MODEL_ID));
+        assert!(!offered.iter().any(|model| model.id == VIBEVOICE_8BIT_MODEL_ID), "not offered once retired");
+
+        let models_dir = std::env::temp_dir().join(format!("murmela-vibevoice-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&models_dir);
+        let package = models_dir.join(directory(eight));
+        fs::create_dir_all(&package).unwrap();
+        for artifact in eight.artifacts {
+            File::create(package.join(artifact.path)).unwrap().set_len(artifact.size_bytes as u64).unwrap();
+        }
+        write_completion_manifest(eight, &package).unwrap();
+        let installed = discover_native_asr_models(&models_dir);
+        let old = installed.iter().find(|model| model.id == VIBEVOICE_8BIT_MODEL_ID).expect("still runs");
+        assert_eq!(old.local_path, package.display().to_string());
+        assert!(crate::native_asr::worker_available(VIBEVOICE_8BIT_MODEL_ID));
+        let listed = list_downloadable_models(Some(&models_dir));
+        let card = listed.iter().find(|model| model.id == VIBEVOICE_8BIT_MODEL_ID).expect("listed while installed");
+        assert!(card.installed);
+        assert_eq!(card.superseded_by.as_deref(), Some(VIBEVOICE_MODEL_ID));
+        assert_eq!(card.availability, ModelAvailability::Available);
+        fs::remove_dir_all(&models_dir).unwrap();
+    }
+
+    #[test]
     fn native_asr_manifests_are_immutable_and_complete() {
         let specs = downloadable_specs();
         let moss = specs
@@ -1876,17 +1950,17 @@ mod tests {
             "88a9518ccd9c7d04a3ebc2c49174f47cebe528096f949760942bc31f7ebe8046"
         );
 
-        let vibe = specs
-            .iter()
-            .find(|spec| spec.id == VIBEVOICE_MODEL_ID)
-            .expect("VibeVoice");
-        assert_eq!(vibe.revision, Some(VIBEVOICE_MODEL_REVISION));
-        assert_eq!(vibe.artifacts.len(), 4);
-        assert_eq!(
-            vibe.artifacts.iter().map(|artifact| artifact.size_bytes).sum::<i64>(),
-            VIBEVOICE_MODEL_SIZE
-        );
-        assert!(vibe.artifacts.iter().all(|artifact| artifact.sha256.len() == 64));
+        for (id, revision, size) in [
+            (VIBEVOICE_MODEL_ID, VIBEVOICE_MODEL_REVISION, VIBEVOICE_MODEL_SIZE),
+            (VIBEVOICE_8BIT_MODEL_ID, VIBEVOICE_8BIT_MODEL_REVISION, VIBEVOICE_8BIT_MODEL_SIZE),
+        ] {
+            let vibe = specs.iter().find(|spec| spec.id == id).expect("VibeVoice");
+            assert_eq!(vibe.revision, Some(revision));
+            assert_eq!(vibe.artifacts.len(), 4);
+            assert_eq!(vibe.artifacts.iter().map(|artifact| artifact.size_bytes).sum::<i64>(), size);
+            assert!(vibe.artifacts.iter().all(|artifact| artifact.sha256.len() == 64));
+            assert!(vibe.artifacts.iter().all(|artifact| artifact.url.contains(revision)));
+        }
         assert!(specs.iter().all(|spec| !spec.id.starts_with("ggml-tiny")));
     }
 

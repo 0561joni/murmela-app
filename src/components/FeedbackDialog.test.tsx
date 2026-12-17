@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { FeedbackDialog, FeedbackPromptBanner } from "./FeedbackDialog";
@@ -16,6 +16,24 @@ describe("Feedback", () => {
     const { container } = render(<FeedbackPromptBanner />);
     await Promise.resolve();
     expect(container.textContent).toBe("");
+  });
+
+  it("asks a regular user how Murmela could be more useful, and says when it's the last time", async () => {
+    for (const [query, wording] of [
+      ["?feedback-prompt", /2,430 words on 6 days so far/],
+      ["?feedback-prompt=2", /This is the last time Murmela asks/],
+    ] as const) {
+      window.history.replaceState(null, "", "/" + query);
+      vi.resetModules();
+      const { FeedbackPromptBanner: Banner } = await import("./FeedbackDialog");
+      const { unmount } = render(<Banner />);
+      expect(await screen.findByText(wording)).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+      await waitFor(() => expect(screen.queryByRole("region", { name: "Feedback" })).toBeNull());
+      unmount();
+    }
+    window.history.replaceState(null, "", "/");
+    vi.resetModules();
   });
 
   it("sends, thanks the user and offers early access", async () => {

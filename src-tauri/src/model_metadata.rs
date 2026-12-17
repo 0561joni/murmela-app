@@ -34,13 +34,29 @@ pub const COHERE_LANGUAGES: &[&str] = &[
     "en", "fr", "de", "es", "it", "pt", "nl", "pl", "el", "ar", "ja", "zh", "vi", "ko",
 ];
 
-pub const VIBEVOICE_MODEL_ID: &str = "vibevoice-asr-8bit-mlx";
-pub const VIBEVOICE_MODEL_NAME: &str = "VibeVoice-ASR 8-bit MLX";
-pub const VIBEVOICE_MODEL_DIR: &str = "vibevoice-asr-8bit-mlx";
-pub const VIBEVOICE_MODEL_REVISION: &str = "725c72e54d6ef875472c27fbc50fab470a960940";
-pub const VIBEVOICE_MODEL_SIZE: i64 = 9_521_624_407;
-/// VibeVoice peaked at about 14 GB in the internal benchmark, so it is
-/// offered only on Macs with at least 18 GB of installed memory.
+/// VibeVoice-ASR at 6 bits: the same accuracy as the 8-bit build it replaced,
+/// about a fifth faster and 1.9 GB smaller (internal measurements).
+pub const VIBEVOICE_MODEL_ID: &str = "vibevoice-asr-6bit-mlx";
+pub const VIBEVOICE_MODEL_NAME: &str = "VibeVoice-ASR 6-bit MLX";
+pub const VIBEVOICE_MODEL_DIR: &str = "vibevoice-asr-6bit-mlx";
+pub const VIBEVOICE_MODEL_REVISION: &str = "c49a90a728418da9a315be05cfd526a2bbe77a5c";
+pub const VIBEVOICE_MODEL_SIZE: i64 = 7_617_803_497;
+/// The retired 8-bit build. Installed copies keep working (same worker) and
+/// are listed until deleted, but it is no longer offered.
+pub const VIBEVOICE_8BIT_MODEL_ID: &str = "vibevoice-asr-8bit-mlx";
+pub const VIBEVOICE_8BIT_MODEL_NAME: &str = "VibeVoice-ASR 8-bit MLX";
+pub const VIBEVOICE_8BIT_MODEL_DIR: &str = "vibevoice-asr-8bit-mlx";
+pub const VIBEVOICE_8BIT_MODEL_REVISION: &str = "725c72e54d6ef875472c27fbc50fab470a960940";
+pub const VIBEVOICE_8BIT_MODEL_SIZE: i64 = 9_521_624_407;
+
+/// Either VibeVoice build: both run on the same worker.
+pub fn is_vibevoice(model_id: &str) -> bool {
+    matches!(model_id, VIBEVOICE_MODEL_ID | VIBEVOICE_8BIT_MODEL_ID)
+}
+
+/// VibeVoice peaked at about 14 GB in the internal benchmark (6-bit in bfloat16:
+/// about 11 GB for a 10-minute piece), so it is offered only on Macs with at
+/// least 18 GB of installed memory.
 pub const VIBEVOICE_MIN_MEMORY_BYTES: u64 = 18 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,7 +155,7 @@ pub fn capabilities_for_model(model_id: &str, engine: &str) -> ModelCapabilities
             ..ModelCapabilities::standard_asr()
         },
         MOSS_MODEL_ID | MOSS_GGUF_MODEL_ID => ModelCapabilities::moss(),
-        VIBEVOICE_MODEL_ID => ModelCapabilities::vibevoice(),
+        VIBEVOICE_MODEL_ID | VIBEVOICE_8BIT_MODEL_ID => ModelCapabilities::vibevoice(),
         _ if engine == "sherpa-onnx"
             || engine == "whisper.cpp-vad"
             || engine == COHERE_ENGINE
@@ -199,9 +215,12 @@ mod tests {
         assert!(moss.native_diarization);
         assert_eq!(moss.maximum_audio_duration_ms, Some(5_400_000));
 
-        let vibe = capabilities_for_model(VIBEVOICE_MODEL_ID, "vibevoice-mlx");
-        assert_eq!(vibe.supported_contexts, [ModelUseContext::FileTranscription]);
-        assert_eq!(vibe.maximum_audio_duration_ms, Some(3_600_000));
+        for id in [VIBEVOICE_MODEL_ID, VIBEVOICE_8BIT_MODEL_ID] {
+            let vibe = capabilities_for_model(id, "vibevoice-mlx");
+            assert_eq!(vibe.supported_contexts, [ModelUseContext::FileTranscription]);
+            assert_eq!(vibe.maximum_audio_duration_ms, Some(3_600_000));
+            assert!(vibe.native_diarization);
+        }
     }
 
     #[test]

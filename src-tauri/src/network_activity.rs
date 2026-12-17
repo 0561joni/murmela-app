@@ -3,7 +3,8 @@
 //! Murmela works offline. It contacts four services, each for one reason that
 //! Settings → General → Network activity lists: Hugging Face for model
 //! downloads, GitHub for the optional update check, Lemon Squeezy to
-//! activate Murmela Pro, and murmela.com when the user sends feedback. Every request goes through a [`Connection`], which
+//! activate a Pro key bought there (until it closes in 2027; our own MURMELA- keys are
+//! checked offline), and murmela.com when the user sends feedback. Every request goes through a [`Connection`], which
 //! refuses any other host and writes one row to `network_activity` when it
 //! ends, also when it fails. A row holds the date, destination, purpose, size
 //! and outcome; never recordings, text, license keys or other personal data.
@@ -82,7 +83,7 @@ impl Destination {
                 "Checks for a new version of Murmela while automatic updates are on or when you press Check now, and downloads it when you choose Download update."
             }
             Destination::LemonSqueezy => {
-                "Activates Murmela Pro once with your license key, and frees this Mac's slot if you deactivate it. Pro then works offline."
+                "Only for license keys bought through Lemon Squeezy: activates Murmela Pro once, and frees this Mac's slot if you deactivate it. Keys starting with MURMELA- are checked on your Mac and never sent."
             }
             Destination::Murmela => {
                 "Sends the feedback you write, only when you press Send, with Murmela's version and plan. Asks for your invite link, with the address you give for rewards, only when you press Get my link. Nothing else, and never in the background."

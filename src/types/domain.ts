@@ -766,4 +766,8 @@ export interface LicenseStatus {
   keyHint: string | null;
   licensedTo: string | null;
   activatedAt: string | null;
+  /** The key was checked on this Mac (a MURMELA- key): removing it is local and frees no slot anywhere. */
+  offline?: boolean;
+  /** Macs a practice licence covers; null or absent for a single-user key. */
+  seats?: number | null;
 }

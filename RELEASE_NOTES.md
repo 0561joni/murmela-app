@@ -1,5 +1,28 @@
 # Release notes
 
+## Murmela 1.5.0: times and dates as numbers, faster meetings, keys that stay on your Mac
+
+### Writes it the way you would
+- Spoken times and dates become digits: "at nine thirty" turns into "at 9:30", "September twenty second" into "September 22nd", "um neun Uhr dreißig" into "um 9:30 Uhr". In English, German, Spanish and French, and only where the words around a number make it a time or a date. File transcripts stay word for word.
+- Drag an audio or video file anywhere over Murmela's window and it opens Files and queues it.
+
+### Better translations
+- Argentinian Spanish sounds Argentinian: translations no longer use words from Spain, or words that are rude in Argentina, such as "coger", "coche", "zumo", "ordenador" or "vosotros". This also applies to rewrites and to the alternatives you get when you click a word.
+- When you dictate a translation to one person you address formally, or to several people, the translation keeps that: now also in Italian, Brazilian Portuguese, Dutch, Polish, German and Spanish, not only in French and Argentinian Spanish.
+
+### Faster meetings
+- VibeVoice transcribes long recordings faster and with about 3 GB less memory, at the same accuracy. A 10-minute meeting took 270 seconds instead of 357 on an M3 Pro. Your installed copy gets faster too.
+- New VibeVoice downloads are the 6-bit version, faster still (222 seconds for the same meeting). The 8-bit copy you have keeps working.
+
+### Licenses that never call home
+- New license keys start with MURMELA- and are checked on your Mac. Adding one makes no connection at all, and one key works on all your Macs. Keys bought earlier keep working.
+- Settings → License: "Remove from this Mac" for new keys, and practice licenses show the practice's name and how many Macs they cover.
+- A friend's invite now brings 3 months of Pro as a key by email.
+
+### Smaller things
+- The "Share a thought" card appears only once you use Murmela regularly, and asks at most twice.
+- Setup no longer suggests Qwen if you switch languages mid-sentence: Live dictation handles that better.
+
 ## Murmela 1.4.0: much faster, on your Mac's graphics chip
 
 ### Faster

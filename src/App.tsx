@@ -33,6 +33,8 @@ import {
   listenFileTranscriptionStatus,
   listenQuickDictateStatus,
   listenStartupStatus,
+  isSupportedAudioPath,
+  isTauriRuntime,
   pickAudioFiles,
   prepareDroppedAudioFiles,
   previewTranscription,
@@ -198,6 +200,10 @@ export function App() {
   const speakerCountHintRef = useRef<number | null>(null);
   speakerCountHintRef.current = speakerCountHint;
   const currentScreenRef = useRef<ScreenId>("dictate");
+  const reviewTargetRef = useRef(reviewTarget);
+  reviewTargetRef.current = reviewTarget;
+  // Where the user was before dragging audio in switched to Files; restored if the drag leaves without a drop.
+  const audioDragReturnRef = useRef<{ screen: ScreenId; review: typeof reviewTarget } | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastIdRef = useRef(0);
   const mainRef = useRef<HTMLElement>(null);
@@ -591,7 +597,7 @@ export function App() {
   // This bypasses Tauri's onDragDropEvent JS API which has known issues on macOS,
   // and uses the same global event system that file-transcription-status events use.
   useEffect(() => {
-    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+    if (!isTauriRuntime()) {
       return;
     }
 
@@ -602,8 +608,28 @@ export function App() {
       .then(async ({ listen }) => {
         if (disposed) return;
 
+        // Audio or video dragged anywhere over the window: switch to Files so the drop lands there.
+        const showFilesForAudioDrag = () => {
+          if (currentScreenRef.current === "files" && !reviewTargetRef.current) return;
+          audioDragReturnRef.current ??= {
+            screen: currentScreenRef.current,
+            review: reviewTargetRef.current,
+          };
+          setReviewTarget(null);
+          setScreen("files");
+          currentScreenRef.current = "files";
+        };
+        const hasAudio = (paths: unknown) =>
+          Array.isArray(paths) && paths.some((path) => typeof path === "string" && isSupportedAudioPath(path));
+
         unlisteners.push(
-          await listen("app://file-drag-enter", () => {
+          await listen<string[]>("app://file-drag-enter", (event) => {
+            if (hasAudio(event.payload)) {
+              showFilesForAudioDrag();
+              setIsTranslateDragActive(false);
+              setIsFileDragActive(true);
+              return;
+            }
             if (currentScreenRef.current === "files") {
               setIsFileDragActive(true);
             }
@@ -640,6 +666,13 @@ export function App() {
           await listen("app://file-drag-leave", () => {
             setIsFileDragActive(false);
             setIsTranslateDragActive(false);
+            const previous = audioDragReturnRef.current;
+            audioDragReturnRef.current = null;
+            if (previous) {
+              currentScreenRef.current = previous.screen;
+              setScreen(previous.screen);
+              setReviewTarget(previous.review);
+            }
           }),
         );
 
@@ -647,6 +680,8 @@ export function App() {
           await listen<string[]>("app://file-drop", async (event) => {
             setIsFileDragActive(false);
             setIsTranslateDragActive(false);
+            if (hasAudio(event.payload)) showFilesForAudioDrag();
+            audioDragReturnRef.current = null;
             if (currentScreenRef.current === "translate" && event.payload[0]) {
               setTranslateOpenRequest({ kind: "file", path: event.payload[0], nonce: Date.now() });
               return;

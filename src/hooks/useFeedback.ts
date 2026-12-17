@@ -3,8 +3,13 @@ import { useEffect, useSyncExternalStore } from "react";
 /** What Murmela knows about the feedback this Mac has sent (see src-tauri/src/feedback.rs). */
 export interface FeedbackStatus {
   sentCount: number;
-  /** Show the one-time "What would make Murmela better?" card now. */
+  /** Show the "How could Murmela be even more useful?" card now. */
   promptDue: boolean;
+  /** Which ask the card is: 1, or 2 for the last one. 0 when it isn't due. */
+  promptRound: number;
+  /** Words dictated so far and on how many days, for the card's wording. */
+  dictatedWords: number;
+  activeDays: number;
   /** Sent feedback at least once, so early-access updates may be turned on. */
   insider: boolean;
   /** Early-access (Insider) updates are on. */
@@ -30,11 +35,23 @@ async function invoke<T>(command: string, payload?: Record<string, unknown>) {
   return tauriInvoke<T>(command, payload);
 }
 
-/** Browser preview only: `?feedback-prompt` shows the one-time card, `?insider` acts as if feedback was sent. */
+/**
+ * Browser preview only: `?feedback-prompt` shows the first ask, `?feedback-prompt=2` the last one, `?insider` acts
+ * as if feedback was sent.
+ */
 let mockStatus: FeedbackStatus = (() => {
   const query = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : new URLSearchParams();
   const insider = query.has("insider");
-  return { sentCount: insider ? 1 : 0, promptDue: query.has("feedback-prompt"), insider, insiderUpdates: false };
+  const promptRound = query.has("feedback-prompt") ? (query.get("feedback-prompt") === "2" ? 2 : 1) : 0;
+  return {
+    sentCount: insider ? 1 : 0,
+    promptDue: promptRound > 0,
+    promptRound,
+    dictatedWords: 2_430,
+    activeDays: 6,
+    insider,
+    insiderUpdates: false,
+  };
 })();
 
 export async function getFeedbackStatus(): Promise<FeedbackStatus> {
@@ -74,7 +91,7 @@ export async function sendFeedback(draft: FeedbackDraft): Promise<FeedbackStatus
   if (!isTauriRuntime()) {
     if (!draft.message.trim()) throw new Error("Write a few words first.");
     await new Promise((resolve) => setTimeout(resolve, 400));
-    mockStatus = { ...mockStatus, sentCount: mockStatus.sentCount + 1, promptDue: false, insider: true };
+    mockStatus = { ...mockStatus, sentCount: mockStatus.sentCount + 1, promptDue: false, promptRound: 0, insider: true };
     return mockStatus;
   }
   return invoke<FeedbackStatus>("send_feedback", { draft });
@@ -82,7 +99,7 @@ export async function sendFeedback(draft: FeedbackDraft): Promise<FeedbackStatus
 
 export async function dismissFeedbackPrompt(): Promise<FeedbackStatus> {
   if (!isTauriRuntime()) {
-    mockStatus = { ...mockStatus, promptDue: false };
+    mockStatus = { ...mockStatus, promptDue: false, promptRound: 0 };
     return mockStatus;
   }
   return invoke<FeedbackStatus>("dismiss_feedback_prompt");

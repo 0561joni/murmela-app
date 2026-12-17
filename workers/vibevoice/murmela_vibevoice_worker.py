@@ -231,6 +231,27 @@ def segment_seconds(item, name, default=0.0):
         return default
 
 
+def run_in_bfloat16(model):
+    """Keep the whole pass in bfloat16, the dtype of the weights.
+
+    mlx-audio 0.4.8 feeds the audio in as float32. Every layer that meets it
+    then computes in float32: the speech encoders, and through the merged
+    prompt embeddings the language model and its cache too. Measured on an
+    M3 Pro (3 Dec 2026): a 10-minute meeting took 357 s instead of 270 s, and
+    3 GB more memory, at the same accuracy (internal measurements).
+    """
+    import mlx.core as mx
+
+    for part in (model.acoustic_tokenizer, model.semantic_tokenizer, model.acoustic_connector, model.semantic_connector):
+        part.set_dtype(mx.bfloat16)
+    encode_speech = model.encode_speech
+
+    def encode_in_bfloat16(speech, *args, **kwargs):
+        return encode_speech(speech.astype(mx.bfloat16), *args, **kwargs).astype(mx.bfloat16)
+
+    model.encode_speech = encode_in_bfloat16
+
+
 def handle(request):
     if request.get("protocolVersion") != PROTOCOL_VERSION:
         raise ValueError("unsupported worker protocol version")
@@ -241,6 +262,7 @@ def handle(request):
 
     use_bundled_tokenizer(request["modelPath"])
     model = load_model(request["modelPath"])
+    run_in_bfloat16(model)
     # Passes after a loop get the audio as samples, which mlx-audio levels to
     # -25 dB FS; a file path is not levelled. Keep every pass like the path.
     model._normalize_audio = lambda audio, *args, **kwargs: audio

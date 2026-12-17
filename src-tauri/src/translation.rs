@@ -133,7 +133,7 @@ pub const MODEL_SHA256: &str = "c30995b3c145e6ef3b3a6fda63749186d83d9c8f16725ff1
 pub const MODEL_SIZE: i64 = 9_660_827_392;
 /// TranslateGemma 4B: about a third of the memory, for Macs where 12B does not fit.
 pub const COMPACT_MODEL_ID: &str = "translategemma-4b-q6-k";
-pub const PROMPT_VERSION: u32 = 6;
+pub const PROMPT_VERSION: u32 = 7;
 /// Line protocol of the resident translation helper (workers/translation).
 pub(crate) const WORKER_PROTOCOL: u64 = 3;
 

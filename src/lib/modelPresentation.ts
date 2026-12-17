@@ -113,14 +113,28 @@ const MODEL_CATALOG: Record<string, CatalogEntry> = {
     recommendedFor: [],
     technicalNames: ["MOSS Transcribe + Diarize 0.9B F16"],
   },
-  "vibevoice-asr-8bit-mlx": {
+  "vibevoice-asr-6bit-mlx": {
     friendlyName: "VibeVoice · Experimental",
-    // 2.6 % WER, 9.4 s; long files at real-time factor 0.49.
+    // The 8-bit build's 2.6 % WER and 9.4 s, measured before the 6-bit switch:
+    // same accuracy at 6 bits, long files at real-time factor 0.37 instead of
+    // 0.59 (internal measurements). Speed stays 1 until re-run.
     speed: 1,
     accuracy: 5,
-    description: "The most accurate engine in Murmela's tests in German, English and French, with speaker labels and your vocabulary, for recordings up to 60 minutes. Transcribes about twice as fast as real time but needs about 14 GB of memory, so it is for files only and needs a Mac with 18 GB or more.",
-    technicalDetails: "VibeVoice-ASR by Microsoft (MIT, published for research and development) · 8-bit MLX · Apple Silicon",
+    description: "The most accurate engine in Murmela's tests in German, English and French, with speaker labels and your vocabulary, for recordings up to 60 minutes. Transcribes a recording in about a third of its length but needs about 11 GB of memory, so it is for files only and needs a Mac with 18 GB or more.",
+    technicalDetails: "VibeVoice-ASR by Microsoft (MIT, published for research and development) · 6-bit MLX · Apple Silicon",
     recommendedFor: ["file_transcription"],
+    technicalNames: ["VibeVoice-ASR 6-bit MLX"],
+  },
+  // Retired download (Dec 2026): installed copies keep working; the 6-bit
+  // build above gives the same results faster with a smaller download.
+  "vibevoice-asr-8bit-mlx": {
+    friendlyName: "VibeVoice · older 8-bit version",
+    // Same accuracy as the 6-bit build; about a fifth slower.
+    speed: 1,
+    accuracy: 5,
+    description: "The earlier VibeVoice download. The 6-bit version gives the same results about a fifth faster with a 1.9 GB smaller download.",
+    technicalDetails: "VibeVoice-ASR by Microsoft (MIT, published for research and development) · 8-bit MLX · Apple Silicon",
+    recommendedFor: [],
     technicalNames: ["VibeVoice-ASR 8-bit MLX"],
   },
   "ggml-large-v3-turbo-q5_0-bin": {

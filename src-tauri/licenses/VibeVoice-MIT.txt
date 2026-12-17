@@ -1,5 +1,6 @@
 Applies to: VibeVoice-ASR by Microsoft (https://github.com/microsoft/VibeVoice), downloaded
-separately as the MLX conversion mlx-community/VibeVoice-ASR-8bit and used unchanged.
+separately as the MLX conversion mlx-community/VibeVoice-ASR-6bit (earlier:
+mlx-community/VibeVoice-ASR-8bit) and used unchanged.
 Microsoft publishes VibeVoice for research and development; Murmela labels it Experimental.
 
 ------------------------------------------------------------------------

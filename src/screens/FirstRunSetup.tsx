@@ -47,7 +47,7 @@ const FIRST_RUN_PITCH: Record<string, string> = {
   "live-pair":
     "Words appear while you speak and are pasted the moment you let go. Made for the shortcut.",
   "qwen3-asr-1.7b-q6-k":
-    "Very accurate in German, English and French, also when you mix them. Ready about a second after you stop.",
+    "Very accurate in German, English and French. Ready about a second after you stop. Less reliable when you switch languages mid-sentence.",
   "ggml-large-v3-turbo-q5_0-bin":
     "The smallest download and works in almost any language, but makes more mistakes when you mix languages.",
 };
@@ -57,7 +57,7 @@ const FIRST_RUN_PITCH: Record<string, string> = {
 // all three got 3–4 words in 100 wrong; they differ in waiting time, languages and size.
 const FIRST_RUN_FACTS: Record<string, string[]> = {
   "live-pair": ["Text ready in about 0.2 s", "English, German, Spanish, French, Italian, Portuguese"],
-  "qwen3-asr-1.7b-q6-k": ["About 1 s wait", "Good with mixed German, English, French"],
+  "qwen3-asr-1.7b-q6-k": ["About 1 s wait", "Best in one language: German, English, French"],
   "ggml-large-v3-turbo-q5_0-bin": ["About 1 s wait", "Close to 100 languages"],
 };
 

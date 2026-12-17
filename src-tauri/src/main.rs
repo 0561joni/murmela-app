@@ -1029,6 +1029,12 @@ async fn preview_transcription(
                 } else {
                     corrected
                 };
+                // Spoken times and dates in digits, like shortcut dictation.
+                let corrected = if quick {
+                    murmela_lib::spoken_numbers::digits_for_dictation(corrected)
+                } else {
+                    corrected
+                };
                 // Paragraphs in a long Quick Dictate too (plan E6).
                 let corrected = if quick && cleanup.1 {
                     let duration = app_state

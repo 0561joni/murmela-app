@@ -169,6 +169,7 @@ export function LicenseCard() {
           <div className="setting-copy">
             <p className="setting-title">
               {status.licensedTo ? `Licensed to ${status.licensedTo}` : "Your key is active on this Mac"}
+              {status.seats ? ` · ${status.seats} Macs` : ""}
             </p>
             <p className="muted">
               Key {status.keyHint}
@@ -199,11 +200,15 @@ export function LicenseCard() {
           : null}
         <div className="setting-row">
           <div className="setting-copy">
-            <p className="setting-title">{status.tier === "trial" ? "End the trial" : "Move to another Mac"}</p>
+            <p className="setting-title">
+              {status.tier === "trial" ? "End the trial" : status.offline ? "Remove the key" : "Move to another Mac"}
+            </p>
             <p className="muted">
               {status.tier === "trial"
-                ? "This Mac goes back to the free version now. A trial can't be started again on this Mac. This needs the internet."
-                : "Your key works on 3 Macs. Deactivating frees this Mac's slot, and this Mac goes back to the free version. This needs the internet."}
+                ? `This Mac goes back to the free version now. A trial can't be started again on this Mac.${status.offline ? "" : " This needs the internet."}`
+                : status.offline
+                  ? "Your key works on every Mac you use, so there's nothing to move. Removing it here returns this Mac to the free version; you can add it again any time."
+                  : "Your key works on 3 Macs. Deactivating frees this Mac's slot, and this Mac goes back to the free version. This needs the internet."}
             </p>
             {error && confirming ? (
               <p className="warning-text" role="alert">
@@ -229,12 +234,12 @@ export function LicenseCard() {
                   disabled={busy !== null}
                   aria-busy={busy === "deactivate" || undefined}
                 >
-                  {busy === "deactivate" ? "Deactivating…" : "Deactivate"}
+                  {busy === "deactivate" ? (status.offline ? "Removing…" : "Deactivating…") : status.offline ? "Remove" : "Deactivate"}
                 </button>
               </>
             ) : (
               <button type="button" className="button button-secondary" onClick={() => setConfirming(true)}>
-                {status.tier === "trial" ? "End trial" : "Deactivate this Mac"}
+                {status.tier === "trial" ? "End trial" : status.offline ? "Remove from this Mac" : "Deactivate this Mac"}
               </button>
             )}
           </div>
@@ -253,7 +258,7 @@ export function LicenseCard() {
       </p>
       {keyForm(
         "License key",
-        "The key is in your receipt email from Lemon Squeezy. Activating sends only the key and an anonymous device label, once. After that Pro works offline.",
+        "The key is in your email from Murmela and starts with MURMELA-. It's checked right here on your Mac: adding it sends nothing anywhere.",
         "Get Murmela Pro",
       )}
     </article>

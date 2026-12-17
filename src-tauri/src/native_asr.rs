@@ -116,10 +116,8 @@ pub fn transcribe_with_native_worker(
     let chunk_ms = native_chunks::chunk_length_ms(crate::memory_pressure::installed_bytes());
     // VibeVoice and MOSS keep the whole recording in memory (MOSS on the GPU:
     // about 85 MB per minute), so long recordings go in pieces.
-    let chunked_engine = matches!(
-        model.id.as_str(),
-        model_metadata::VIBEVOICE_MODEL_ID | model_metadata::MOSS_GGUF_MODEL_ID
-    );
+    let chunked_engine =
+        model_metadata::is_vibevoice(&model.id) || model.id == model_metadata::MOSS_GGUF_MODEL_ID;
     let output = if chunked_engine && duration_ms > chunk_ms {
         transcribe_in_chunks(model, request, &prepared, duration_ms, chunk_ms, models_dir, &log, &mut fallback, &report)?
     } else {
@@ -608,7 +606,7 @@ fn run_worker_process(
             model.model_name
         )
     })?;
-    let max_tokens = if model.id == model_metadata::VIBEVOICE_MODEL_ID {
+    let max_tokens = if model_metadata::is_vibevoice(&model.id) {
         32_768
     } else {
         65_536
@@ -821,7 +819,7 @@ struct WorkerLayout {
 
 fn worker_layout(model_id: &str) -> Option<WorkerLayout> {
     match model_id {
-        model_metadata::VIBEVOICE_MODEL_ID => Some(WorkerLayout {
+        model_metadata::VIBEVOICE_MODEL_ID | model_metadata::VIBEVOICE_8BIT_MODEL_ID => Some(WorkerLayout {
             environment_key: "MURMELA_VIBEVOICE_WORKER",
             directory: "vibevoice",
             executable_name: "murmela-vibevoice-worker",

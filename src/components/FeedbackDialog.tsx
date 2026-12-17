@@ -258,15 +258,29 @@ export function FeedbackDialog({ onClose }: { onClose: () => void }) {
   );
 }
 
-/** The one-time invitation, shown on the Dictate screen after Murmela has been in real use for a while. */
+/**
+ * The invitation on the Dictate screen, once Murmela has become part of someone's day (see feedback.rs for when).
+ * It asks at most twice, and never again once they have sent feedback in any way.
+ */
 export function FeedbackPromptBanner() {
   const { status, dismissPrompt } = useFeedback();
   if (!status?.promptDue) return null;
+  const last = status.promptRound >= 2;
+  const words = status.dictatedWords.toLocaleString();
   return (
     <div className="pro-banner feedback-banner" role="region" aria-label="Feedback">
       <p>
-        <strong>What's one thing that would make Murmela better?</strong>{" "}
-        <span className="muted">Everyone who answers gets early access and an exclusive look for Mela.</span>
+        <strong>
+          {last
+            ? "You're still dictating with Murmela. Is there one thing that would make it better for you?"
+            : "Murmela seems to help in your daily work. How could it be even more useful for you?"}
+        </strong>{" "}
+        <span className="muted">
+          {last
+            ? "This is the last time Murmela asks. A sentence is plenty, and it reaches me directly."
+            : `${words} words on ${status.activeDays} days so far. A sentence is plenty, and it reaches me directly.`}{" "}
+          As thanks: early access and Mela's Aurora look.
+        </span>
       </p>
       <div className="pro-banner-actions">
         <button type="button" className="link-button" onClick={() => void dismissPrompt().catch(() => undefined)}>
@@ -277,7 +291,7 @@ export function FeedbackPromptBanner() {
           className="button button-primary pro-banner-cta"
           onClick={openFeedback}
         >
-          Tell me
+          Share a thought
         </button>
       </div>
     </div>

@@ -301,18 +301,18 @@ const mockDownloadableModels: DownloadableModel[] = [
     },
   },
   {
-    id: "vibevoice-asr-8bit-mlx",
+    id: "vibevoice-asr-6bit-mlx",
     engine: "vibevoice-mlx",
-    modelName: "VibeVoice-ASR 8-bit MLX",
+    modelName: "VibeVoice-ASR 6-bit MLX",
     description:
       "The most accurate engine for files: long recordings with speaker labels, timestamps, mixed languages and your vocabulary.",
-    sizeBytes: 9_521_624_407,
+    sizeBytes: 7_617_803_497,
     profile: "accurate",
     availability: "available",
     availabilityReason: null,
     installed: false,
     requirements:
-      "Apple Silicon · macOS 14+ · at least 18 GB of memory (about 14 GB while transcribing) · file transcription only",
+      "Apple Silicon · macOS 14+ · at least 18 GB of memory (about 11 GB while transcribing) · file transcription only",
     artifactCount: 4,
     capability: "asr",
     capabilities: {
@@ -456,7 +456,7 @@ let mockStartupStatus: StartupStatus = {
 };
 const mockStartupListeners = new Set<(status: StartupStatus) => void>();
 
-function isTauriRuntime() {
+export function isTauriRuntime() {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
@@ -748,7 +748,7 @@ export async function getLicenseStatus(): Promise<LicenseStatus> {
 export async function activateLicense(licenseKey: string): Promise<LicenseStatus> {
   if (!isTauriRuntime()) {
     const key = licenseKey.trim();
-    if (!key) throw new Error("Paste the license key from your receipt email.");
+    if (!key) throw new Error("Paste the license key from your Murmela email.");
     mockLicense = {
       ...mockFreeLicense,
       pro: true,
@@ -1362,8 +1362,11 @@ const MOCK_MIME_TYPES: Record<string, string> = {
   avi: "video/x-msvideo",
 };
 
-function isSupportedAudioPath(filePath: string) {
-  const extension = filePath.split(".").pop()?.toLowerCase() ?? "";
+/** True for the audio and video files Files mode transcribes (mirrors audio_preprocess.rs). */
+export function isSupportedAudioPath(filePath: string) {
+  const name = filePath.split(/[\\/]/).pop() ?? "";
+  if (!name.includes(".")) return false;
+  const extension = name.split(".").pop()?.toLowerCase() ?? "";
   return Object.prototype.hasOwnProperty.call(MOCK_MIME_TYPES, extension);
 }
 
@@ -1581,7 +1584,7 @@ const mockNetworkDestinations: NetworkDestination[] = [
     name: "Lemon Squeezy",
     host: "api.lemonsqueezy.com",
     reason:
-      "Activates Murmela Pro once with your license key, and frees this Mac's slot if you deactivate it. Pro then works offline.",
+      "Only for license keys bought through Lemon Squeezy: activates Murmela Pro once, and frees this Mac's slot if you deactivate it. Keys starting with MURMELA- are checked on your Mac and never sent.",
   },
 ];
 let mockNetworkEntries: NetworkActivityEntry[] = [

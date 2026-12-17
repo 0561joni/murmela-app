@@ -158,9 +158,11 @@ Model: OpenMOSS / MOSI.AI. They run in the transcribe.cpp helper (see above).
 
 ## VibeVoice-ASR, MLX, and mlx-audio
 
-VibeVoice-ASR 8-bit MLX weights are downloaded separately from the pinned
+VibeVoice-ASR 6-bit MLX weights are downloaded separately from the pinned
+`mlx-community/VibeVoice-ASR-6bit` revision
+`c49a90a728418da9a315be05cfd526a2bbe77a5c` (the earlier 8-bit download,
 `mlx-community/VibeVoice-ASR-8bit` revision
-`725c72e54d6ef875472c27fbc50fab470a960940`. The model card and Microsoft's repository declare
+`725c72e54d6ef875472c27fbc50fab470a960940`, keeps working where installed). The model card and Microsoft's repository declare
 it MIT-licensed (`licenses/VibeVoice-MIT.txt`). Microsoft publishes VibeVoice for
 research and development and does not recommend commercial or real-world use
 without further testing; Murmela labels it Experimental and offers it only on

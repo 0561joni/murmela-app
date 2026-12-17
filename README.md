@@ -183,7 +183,7 @@ deployment target.
 | Dictation, files, Whisper, Qwen3-ASR and MOSS | macOS 11+ |
 | Live dictation (live pair) | macOS 14+ |
 | Recording a call's sound | macOS 14.4+ |
-| VibeVoice-ASR 8-bit MLX (experimental) | macOS 14+, 18 GB+ memory |
+| VibeVoice-ASR 6-bit MLX (experimental) | macOS 14+, 18 GB+ memory |
 | GPU acceleration for Whisper | Metal |
 
 ## Models
@@ -196,9 +196,10 @@ the models folder by hand are listed as custom models, for example:
 
 MOSS Transcribe + Diarize is a 0.99 GB model (Q8_0) that runs on the graphics
 processor in the transcribe.cpp helper, for shortcut dictation, Quick Dictate, and
-files up to 90 minutes. VibeVoice-ASR is a 9.52 GB file-only model
-and the most accurate in our tests; it is offered on Apple Silicon Macs with macOS 14
-or newer and at least 18 GB of memory (it uses about 14 GB while transcribing). Both use
+files up to 90 minutes. VibeVoice-ASR is a 7.62 GB file-only model (6-bit; installed
+copies of the earlier 8-bit download keep working) and the most accurate in our tests;
+it is offered on Apple Silicon Macs with macOS 14 or newer and at least 18 GB of memory
+(it uses about 11 GB while transcribing). Both use
 their own timestamps, speakers, automatic language detection, and Murmela vocabulary
 context. Their native speaker labels are preserved even when standalone speaker
 post-processing is off.
